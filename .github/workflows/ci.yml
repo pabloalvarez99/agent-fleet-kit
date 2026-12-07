@@ -15,5 +15,6 @@ jobs:
           for f in bin/*; do
             case "$(head -1 "$f")" in *python*) python3 -m py_compile "$f" ;; *) bash -n "$f" ;; esac
           done
+          python3 -m compileall -q src tests
       - name: Pruebas
         run: tests/run

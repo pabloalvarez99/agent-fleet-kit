@@ -15,3 +15,6 @@ FLOTA_CWD=/home/usuario/src/app
 #HERDR_CUOTA=/home/usuario/bin/mi-medidor-de-cupo
 #HERDR_SIN_COLA_REMOTO=acme/tools
 #CI_STATE_NON_GATING_PATHS=.github/workflows/nightly.yml
+
+# cb: el repositorio git que guarda vault/ y el índice. Por defecto ~/cerebro.
+#CEREBRO_RAIZ=/home/usuario/cerebro

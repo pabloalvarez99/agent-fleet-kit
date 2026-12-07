@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # tests/run [filtro]: corre cada prueba del kit y resume. Sale ≠0 si alguna falla. No toca herdr ni GitHub: todo es falso.
+# Las pruebas de tiempo de cb quedan sin correr salvo con CB_TIEMPOS=1 (se miden con la máquina tranquila).
 set -u; cd "$(dirname "$0")" || exit 2; f=0; n=0
-for t in *.test.sh *.test.py; do
+for t in *.test.sh *.test.py cb/test_*.py; do
   [ -e "$t" ] || continue; case $t in *"${1:-}"*) ;; *) continue ;; esac
   n=$((n + 1)); out=$(mktemp)
-  if case $t in *.py) python3 "$t" ;; *) bash "$t" ;; esac >"$out" 2>&1; then
+  if case $t in *.py) python3 "$t" ;; *) bash "$t" ;; esac >"$out" 2>&1 </dev/null; then
     c=$(grep -c '^ok ' "$out"); [ "$c" = 0 ] && c=$(sed -n 's/^Ran \([0-9]*\) tests.*/\1/p' "$out")
-    echo "ok   $t (${c:-0} comprobaciones)"
+    s=$(sed -n 's/^OK (skipped=\([0-9]*\)).*/\1/p' "$out"); c=$((${c:-0} - ${s:-0}))
+    echo "ok   $t ($c comprobaciones${s:+, $s sin correr})"
   else echo "FAIL $t"; grep -vE '^ok ' "$out" | tail -15 | sed 's/^/     /'; f=$((f + 1)); fi
   rm -f "$out"
 done

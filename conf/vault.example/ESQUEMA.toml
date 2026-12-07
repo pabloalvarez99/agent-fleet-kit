@@ -1,0 +1,63 @@
+# Esquema del vault. Lo valida `cb g` y `cb e`, y lo revisa `cb doctor --esquema`.
+# Rutas válidas (sin .md):
+#   empresas/<empresa>/{ficha, personas/…, clientes/…, bitacora/<AAAA-MM>/…}
+#   empresas/<empresa>/proyectos/<proyecto>/{ficha, estado, <subcarpeta>/…} (lecciones/<slug>: tipo leccion, lo escribe cb lec)
+#   transversal/<área>/{ficha, estado, …} · transversal/bitacora/<AAAA-MM>/… · transversal/lecciones/<slug> · personal/… · archivo/…
+# Bitácora: cb g …/bitacora/AAAA-MM/AAAA-MM-DD-tema agrega «## HH:MM tema — Título» al archivo del día
+# …/bitacora/AAAA-MM/AAAA-MM-DD.md (frontmatter destilada: false, hasta que alguien lo destila a estado y lecciones).
+
+tipos = ["ficha", "estado", "decision", "runbook", "doc", "bitacora", "persona", "cliente", "leccion"]
+
+# Frontmatter propio de una «leccion» (cb lec): veces, creada, ultima y estructura (opcional: el hook, script o lint que la vuelve innecesaria).
+leccion_campos = ["veces", "creada", "ultima", "estructura"]
+
+# Líneas máximas de una nota «estado» (cb e la sobrescribe entera).
+estado_max_lineas = 40
+
+# Una empresa por cliente o línea de trabajo. Un agente ve su empresa y lo transversal; para cruzar tiene que pedirlo (--todas).
+[empresas.acme]
+nombre = "Acme"
+proyectos = ["app", "gerencia"]
+
+[empresas.globex]
+nombre = "Globex"
+proyectos = ["mercado", "cotizador"]
+
+# Subcarpeta de proyecto → tipo que fija.
+[subcarpetas_proyecto]
+runbooks = "runbook"
+decisiones = "decision"
+docs = "doc"
+legal = "doc"
+diseno = "doc"
+lecciones = "leccion"
+
+# Subcarpeta directa de una empresa → tipo.
+[subcarpetas_empresa]
+personas = "persona"
+clientes = "cliente"
+bitacora = "bitacora"
+
+# Áreas de transversal/ → tipo por defecto (-t puede cambiarlo salvo en decisiones, bitacora y lecciones).
+[transversal]
+infra = "doc"
+flota = "doc"
+reglas-agentes = "doc"
+orquestador = "doc"
+recursos = "doc"
+cerebro = "doc"
+principios = "doc"
+decisiones = "decision"
+bitacora = "bitacora"
+lecciones = "leccion"
+
+# Otras raíces válidas → tipo por defecto.
+[raices]
+personal = "doc"
+archivo = "doc"
+
+# Carpeta de trabajo → empresa/proyecto. Gana el prefijo más largo; ~ = HOME. Decide qué ve cb q, cb ctx y cb lec desde esa
+# carpeta, y de cada una se indexan README*, AGENTS.md, CLAUDE.md y docs/**.
+[cwd]
+"~/src/acme-app" = "acme/app"
+"~/src/globex-mercado" = "globex/mercado"

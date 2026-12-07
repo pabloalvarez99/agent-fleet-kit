@@ -1,12 +1,12 @@
 # agent-fleet-kit
 
-The launch, ownership, watchdog and wait scripts from a fleet of Claude Code agents that ships to production.
+The launch, ownership, watchdog, wait and memory tools from a fleet of Claude Code agents that ships to production.
 
-I run a fleet of Claude Code agents that builds and operates a security platform. It merged 3,630 pull requests in 82 days, and [my profile](https://github.com/pabloalvarez99) says how that was counted. The agents write the code. These scripts are part of the system they work inside: how an agent starts, who owns a pull request, and who picks it up when nobody does.
+I run a fleet of Claude Code agents that builds and operates a security platform. It merged 3,630 pull requests in 82 days, and [my profile](https://github.com/pabloalvarez99) says how that was counted. The agents write the code. These scripts are part of the system they work inside: how an agent starts, who owns a pull request, who picks it up when nobody does, and what every agent remembers.
 
 They are the scripts that run in production, with the product's repository and paths turned into configuration. Parts that depend on tools not published here were removed, and the header of each script says what it expects.
 
-None of them asks a model anything. The decisions are made by bash, Python, `gh` and `jq`.
+None of them asks a model anything. The decisions are made by bash, Python, SQLite, `gh` and `jq`.
 
 ## What a round looks like
 
@@ -40,6 +40,8 @@ The agent that wrote a change is never the one that approves it. A verifier is a
 | `ci-state` | The authority on whether CI finished green on one exact head. Only the runs that can hold a merge count. |
 | `foto-prs` | Writes the one-query snapshot of open pull requests that `espera-ci` reads. |
 | `brief-lint` | Warns when a brief is long, repeats the rules every agent already gets, or has no pointer to a note. |
+| `cb` | The memory the agents share. It has its own section below. |
+| `cb-ctx-hook` | A Claude Code SessionStart hook. It puts the context package of the session's project in front of the agent. |
 
 ## Rules the code enforces
 
@@ -56,6 +58,61 @@ Each rule is in the code next to the date of the failure that produced it.
 - **The role picks the model.** One table, and the first row that matches wins over whatever the launcher asked for.
 - **A brief points to notes.** It has 25 lines at most. What every agent must know lives in one place, and `brief-lint` flags a brief that copies it.
 
+## `cb`, the memory the agents share
+
+An agent starts with no memory of what the others learned. `cb` gives the fleet one. It is a git repository of Markdown notes that every agent reads before it works and writes when it finishes.
+
+In the fleet's own vault, 12,829 commits made between 2026-11-03 and 2026-12-07 carry the `nota:` message that `cb` writes. The vault holds 6,513 notes and 433 lessons, and the most repeated lesson was recorded 227 times. I counted those on 2026-12-07 with `git log --grep '^nota: '`, `find` and `grep`.
+
+| Command | What it does |
+| --- | --- |
+| `cb q QUESTION` | Up to five fragments that answer a question, ranked with BM25 over an SQLite FTS5 index of the vault and of the docs of each repository. |
+| `cb b TERMS` | The notes that contain the terms, best first. |
+| `cb l NOTE -s SECTION` | One note by approximate name, or one section of it. |
+| `cb p PROJECT` | The fact sheet of a project. |
+| `cb ctx` | The package a session starts with. It has the fact sheet, the status, three recent decisions, the five most repeated lessons and the runbooks. |
+| `cb g PATH "title"` | Saves a note from stdin and commits only that file. |
+| `cb e PATH` | Overwrites a status note. |
+| `cb lec "rule"` | Records a lesson. A rule that says the same as a stored one adds to its count. |
+| `cb r`, `cb doctor` | The notes that changed last, and a health check for broken links, duplicates, notes with a secret and notes outside the schema. |
+
+It needs git and Python 3.12 or later, and nothing outside the standard library. What it enforces:
+
+- **A note has one place.** The vault has a schema, `ESQUEMA.toml`. `cb g` refuses a path outside it and prints the shapes that are valid. The folder decides the type of the note.
+- **A session report is a section, not a file.** By 2026-11-16, 84 reports had piled up in the runbooks folder in four days, one per pull request. A dated note now becomes a section of that day's log, and the runbooks folder keeps only runbooks.
+- **Saving never takes another agent's work.** Many agents save to the same repository at once. `cb g` commits by pathspec, retries while git holds its index lock, and writes the day's log under a file lock. The test starts 20 writers at once and every section must survive.
+- **Status is overwritten and history is appended.** A status note has 40 lines at most, and `cb e` replaces it whole.
+- **An agent sees its own company.** The working directory maps to a company and a project. `cb q`, `cb ctx` and `cb lec` show that company and what all of them share. Crossing takes `--todas`. `cb ctx` also drops any line that names the folder or the repository of another company.
+- **Context has a budget.** `cb ctx` fits in 1,000 tokens and trims its longest section first. The hook that injects it has a two-second cap and always exits 0, so a broken vault never stops a session.
+- **Secrets stay out.** `cb g` and `cb lec` reject a text that carries a token. `cb q` and `cb ctx` replace a line that looks like one. A document named like a credentials file is not indexed.
+- **A lesson that repeats is counted.** `cb lec` compares the new rule with the stored ones using BM25, with no model. At a similarity of 0.34 or more it adds to the stored lesson. That threshold comes from a test set where 14 paraphrases must add to their lesson and 20 different rules must create a new one. The weakest paraphrase scores 0.38 and the closest different rule scores 0.30.
+- **Every line costs tokens.** The output is short on purpose. A search returns eight notes with their best line, and a question returns five fragments of three lines.
+
+To try it on an empty vault:
+
+```bash
+export CEREBRO_RAIZ=$(mktemp -d) PATH=$PWD/bin:$PATH
+cp -r conf/vault.example $CEREBRO_RAIZ/vault && git -C $CEREBRO_RAIZ init -q
+echo "An agent slept through a CI run and burned its budget. Agents now register a wait and end their turn." |
+  cb g transversal/decisiones/2026-12-07-waits "Wait on events, not on timers"
+cb lec "Espera la CI con espera-ci, nunca con sleep" --porque "un sleep gasta tokens mientras la sesión no hace nada"
+cb lec "No esperes la CI con sleep: usa espera-ci"
+cb q "how do agents wait for CI"
+```
+
+```
+guardada transversal/decisiones/2026-12-07-waits
+creada transversal/lecciones/espera-ci-sleep
+sumada transversal/lecciones/espera-ci-sleep (veces 2)
+transversal/decisiones/2026-12-07-waits:12-13  § Wait on events, not on timers
+  An agent slept through a CI run and burned its budget. Agents now register a wait and end their turn.
+transversal/lecciones/espera-ci-sleep:19-20  § Espera la CI con espera-ci, nunca con sleep · Evidencia
+  - 2026-12-07: creada
+  - 2026-12-07: «No esperes la CI con sleep: usa espera-ci»
+```
+
+The second `cb lec` says the same thing in other words, so it added to the first lesson. A note with a token in it, or a note in a folder the schema does not know, is rejected with the reason.
+
 ## Try it without any agents
 
 ```bash
@@ -63,7 +120,7 @@ git clone https://github.com/pabloalvarez99/agent-fleet-kit && cd agent-fleet-ki
 tests/run
 ```
 
-The tests fake herdr, `gh`, the load average and the temperature sensor. They need bash, jq, git, util-linux and Python 3.
+The tests fake herdr, `gh`, the load average and the temperature sensor. They need bash, jq, git, util-linux and Python 3.12 or later with SQLite FTS5. The four timing tests of `cb` run only with `CB_TIEMPOS=1`, on a quiet machine.
 
 To see what the watchdog would do on a repository, without starting anything:
 
@@ -87,6 +144,13 @@ You need Linux with a systemd user session, [herdr](https://github.com/herdrdev/
 2. Copy `conf/entorno.example` to `~/.config/flota/entorno` and set the repository and its checkout.
 3. Copy `conf/roles.tsv.example` to `~/.config/herdr-agente/roles.tsv`.
 4. Copy `systemd/*` to `~/.config/systemd/user/`, then run `systemctl --user enable --now vigia-pr.timer herdr-pendientes.timer espera-ci.timer`.
+5. For `cb`, make a folder that is a git repository, `~/cerebro` by default, with `db/` in its `.gitignore`. Copy `conf/vault.example` into it as `vault`, and list your companies, projects and working directories in its `ESQUEMA.toml`.
+6. To start every session with its context, register `cb-ctx-hook` as a SessionStart hook in `~/.claude/settings.json`:
+
+```json
+{ "hooks": { "SessionStart": [ { "matcher": "^(startup|clear|compact)$",
+    "hooks": [ { "type": "command", "command": "cb-ctx-hook", "timeout": 5 } ] } ] } }
+```
 
 To start one agent by hand:
 
@@ -114,14 +178,17 @@ herdr-agente arregla-login ~/src/app briefs/arregla-pr.md --nota "Tu PR: #12 de 
 | `ESPERAS_DIR`, `ESPERAS_FOTO` | `espera-ci`, `foto-prs` | Where the waits and the snapshot live. Default `~/.local/state/esperas` and `~/.local/state/flota/foto-prs.json`. |
 | `CI_STATE_NON_GATING_PATHS` | `ci-state` | Workflow files that never hold a merge, comma-separated. |
 | `AGENTES_MAX`, `RESUME_C`, `CARGA_OFF` | `carga-ok` | A cap on working agents, the temperature limit in °C, and a switch that opens the gate. |
+| `CEREBRO_RAIZ`, `CEREBRO_INDICE` | `cb` | The git repository that holds `vault/`, and the SQLite index file. Default `~/cerebro` and `db/vault.sqlite` inside it. |
+| `CB_CTX_MAX_TOKENS` | `cb-ctx-hook` | The budget of the context package. Default 1000. |
 
 ## What is not here
 
 - The merge queue and its policy: risk tiers, two verifiers from different model families for high-risk changes, verdicts that carry over a pure rebase. `vigia-pr` has the two hooks it plugs into.
-- The lane for heavy test runs, the verification skills and the memory CLI.
+- The lane for heavy test runs and the verification skills.
+- The parts of `cb` that read the live state of the fleet (pull requests, CI, agents, machines), its index of the whole workstation, its MCP server, and the nightly routine that distills each day's log into status notes and lessons.
 - The quota meter. The kit has only its contract.
 
-`foto-prs` is the one script written for this kit. In the fleet that snapshot comes from a GitHub cache that every tool shares.
+`foto-prs` is the one script written for this kit. In the fleet that snapshot comes from a GitHub cache that every tool shares. The example vault and five test files were also written for it: the tests of `carga-ok`, `rol-de`, `brief-lint` and `ci-state`, and `tests/cb/test_cli.py`. In the fleet the `cb` command line is tested against the real vault.
 
 ## The fleet speaks Spanish
 
@@ -130,6 +197,12 @@ The agents are briefed in Spanish, so names, comments and messages are Spanish t
 | Spanish | English |
 | --- | --- |
 | vigía | watchman |
+| cerebro | brain |
+| bitácora | log |
+| lección | lesson |
+| ficha, estado | fact sheet, status |
+| empresa | company |
+| transversal | shared by every company |
 | dueño | owner |
 | arregla | fix |
 | pendientes | pending launches |

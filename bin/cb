@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""cb: la memoria compartida de una flota de agentes. Salida corta a propósito: cada línea cuesta tokens."""
+# Despachador: `cb X …` importa solo src/cerebro/cmd/X.py y llama a su main(args).
+# Agregar un subcomando = agregar ese archivo, con AYUDA y main(args); la ayuda se arma sola.
+import importlib
+import sys
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+CMD = SRC / "cerebro" / "cmd"
+sys.path.insert(0, str(SRC))
+
+
+def modulo(nombre):
+    if not nombre.isidentifier() or nombre.startswith("_") or not (CMD / f"{nombre}.py").is_file():
+        return None
+    return importlib.import_module(f"cerebro.cmd.{nombre}")
+
+
+def subcomandos():
+    """Módulos de cmd/ que no son alias, en el orden de la ayuda (ORDEN, luego nombre)."""
+    mods = [modulo(p.stem) for p in CMD.glob("*.py")]
+    mods = [m for m in mods if m and not hasattr(m, "ALIAS_DE")]
+    return sorted(mods, key=lambda m: (getattr(m, "ORDEN", 1000), m.__name__))
+
+
+def ayuda():
+    lineas = [__doc__.strip(), "", "cb                      Home.md (punto de partida)"]
+    lineas += [m.AYUDA for m in subcomandos()]
+    return "\n".join(lineas)
+
+
+def inicio():
+    from cerebro.comun import VAULT
+    portada = VAULT / "Home.md"
+    if not portada.is_file():
+        sys.exit(f"no hay vault en {VAULT}: copia conf/vault.example ahí (o apunta CEREBRO_RAIZ a su carpeta padre) y haz git init")
+    print(portada.read_text())
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        return inicio()
+    if args[0] in ("-h", "--help", "ayuda"):
+        return print(ayuda())
+    m = modulo(args[0])
+    if not m:
+        sys.exit(ayuda())
+    if args[1:] in (["-h"], ["--help"]):
+        return print(m.AYUDA)
+    sys.exit(m.main(args[1:]))
+
+
+if __name__ == "__main__":
+    main()
