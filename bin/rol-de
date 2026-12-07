@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# rol-de <nombre>: imprime «<modelo> <esfuerzo>» o «script <comando>» para ese agente. Sin salida: vale lo que pida quien lanza.
+# Tabla: ~/.config/herdr-agente/roles.tsv. Sin tabla, las reglas previas: orquest*/orchest* Opus alto, obs-* libre, resto modelo-fijo.
+set -u
+nombre=${1:?uso: rol-de <nombre>}
+conf=${HERDR_AGENTE_CONF:-$HOME/.config/herdr-agente}
+if [ -r "$conf/roles.tsv" ]; then
+  while IFS=$'\t' read -r patron a b; do
+    case $patron in ''|\#*) continue ;; esac
+    # shellcheck disable=SC2053  # el patrón va sin comillas: es un glob a propósito
+    if [[ $nombre == $patron ]]; then echo "$a $b"; exit 0; fi
+  done <"$conf/roles.tsv"
+  exit 0
+fi
+case $nombre in
+  orquest*|orchest*) echo claude-opus-5-5 high ;;
+  obs-*) ;;
+  *) [ -r "$conf/modelo-fijo" ] && cat "$conf/modelo-fijo" ;;
+esac
+exit 0

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# vigia-pr: ningún PR abierto queda sin dueño (regla del 2026-11-12: la CI no puede estar ociosa mientras hay PR abiertos).
+# Cada 10 min (timer), sin modelo. Por PR abierto de FLOTA_REPO, sobre su head actual:
+#   CI roja o conflicto con main        → lanza arregla-<pr>-<sha7>          (brief arregla-pr.md)
+#   VERIFY CHANGES o ISSUES en el head  → lanza arregla-<pr>-<sha7> con los hallazgos
+#   CI verde sin veredicto que cuente   → lanza verify-<pr>-<sha7>           (brief verify-pr.md)
+#   CI corriendo, o el PR ya va en la fila de fusión → nada.
+# Una sola sesión por (PR, head, tipo); reintento tras VIGIA_REINTENTO_MIN (180).
+# Qué veredicto cuenta: sin VIGIA_POLITICA, un «VERIFY APPROVED <sha>» sobre el head. VIGIA_POLITICA es un comando que
+# imprime «POLICY #<pr> <sha8> …», con «HOLD: <motivo>» cuando falta algo: así se enchufa la política de un tren de fusión.
+# VIGIA_EN_TREN es un comando que imprime los PR que ya van en la fila: esos no se tocan.
+# Apagar: systemctl --user disable --now vigia-pr.timer. Prueba sin lanzar: vigia-pr --seco
+set -u
+R=${FLOTA_REPO:?vigia-pr: falta FLOTA_REPO (dueño/repo)}; C=$HOME/.cache/vigia-pr; mkdir -p "$C"; exec 9>"$C/lock"; flock -n 9 || exit 0
+B=${FLOTA_BRIEFS:-$(dirname "$(readlink -f "$0")")/../briefs}; REPO=${FLOTA_CWD:?vigia-pr: falta FLOTA_CWD (checkout donde trabajan los agentes)}; seco=${1:-}
+export VIGIA_CUPO=${VIGIA_CUPO:-2}   # tope por vuelta (2026-11-25: sin tope lanzó ~20 sesiones a la vez y la carga de la máquina llegó a 138)
+LANZADOS_F=$C/lanzados.$$; echo 0 > "$LANZADOS_F"
+log() { echo "$(date '+%F %H:%M') $*" >>"$C/log"; [ -n "$seco" ] && echo "$*"; }
+ya() { local f=$C/$1; [ -e "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt $(( ${VIGIA_REINTENTO_MIN:-180} * 60 )) ]; }
+# Dueña = cualquier sesión viva en herdr, en cualquier estado (30-11: solo contaba «working» y las que esperan CI o heavy salen «done» → duplicados).
+vivo() { herdr agent list 2>/dev/null | jq -e --arg p "^$1" '[.result.agents[]|select((.name//"")|test($p))]|length>0' >/dev/null; }
+# Registro de dueños (pr-dueno): cubre dueños cuyo nombre no lleva el número del PR.
+# Un relevo por contexto hereda el PR: lote-analisis-1 → lote-analisis-2 (misma base que relevo-contexto: sin «-N» ni «-N-eM»).
+dueno_vivo() { local d b; d=$(pr-dueno --quien "$1" 2>/dev/null) || return 1
+  herdr agent get "$d" >/dev/null 2>&1 && { echo "$d"; return; }
+  b=$(sed -E 's/(-[0-9]+)-e[0-9]+$/\1/; s/-[0-9]+$//' <<<"$d")
+  herdr agent list 2>/dev/null | jq -er --arg p "^${b//./\\.}(-[0-9]+)?(-e[0-9]+)?$" '[.result.agents[]|(.name//"")|select(test($p))][0]'; }
+lanza() { local nombre=$1 brief=$2 nota=$3 marca=$4 cwd=${5:-$REPO}
+  # Un diagnóstico ya escrito (VIGIA_DIAGNOSTICOS/<pr>.md, de un paso de triaje más barato) viaja en la nota: el arreglo no investiga de nuevo.
+  pr0=$(sed -E 's/^[a-z]+-(ws)?([0-9]+)-.*/\2/' <<<"$nombre"); diag=${VIGIA_DIAGNOSTICOS:-}/$pr0.md
+  [ -n "${VIGIA_DIAGNOSTICOS:-}" ] && [ -f "$diag" ] && nota="$nota Diagnóstico previo (no investigues de nuevo): $diag."
+  ya "$marca" && return
+  # Una sola sesión por PR, del tipo que sea (antes verify y arregla corrían a la vez sobre el mismo PR; mejora 2026-11-13).
+  pr=$(sed -E 's/^[a-z]+-(ws)?([0-9]+)-.*/\1\2/' <<<"$nombre")
+  d=$(dueno_vivo "$pr") && { log "$nombre: #$pr tiene dueño registrado vivo ($d)"; return; }
+  vivo "(verify|arregla|verify[0-9])-?$pr(-|$)" && { log "$nombre: ya hay sesión viva en #$pr"; return; }
+  # Mismo head con otro nombre (2026-11-25: el autor lanzó su verify y aquí salió otro con otro nombre): se mira el sha7.
+  vivo "(verify|revisa|arregla)[a-z0-9-]*-${nombre##*-}(-|$)" && { log "$nombre: ya hay sesión viva en el head ${nombre##*-}"; return; }
+  # Cupo por vuelta: los recién lanzados aún no cuentan como working en herdr (antes se pasaba el tope de 6).
+  [ "$(cat "$LANZADOS_F")" -ge "$VIGIA_CUPO" ] && { log "$nombre: cupo de la vuelta usado; próxima vuelta"; return; }
+  # Sin cupo (carga o tope de agentes): no marcar, así lo reintenta la próxima vuelta en vez de esperar 3 h.
+  m=$(carga-ok) || { log "$nombre: sin cupo ($m); reintento en la próxima vuelta"; return; }
+  log "lanza $nombre ($nota)"; [ -n "$seco" ] && return
+  echo $(( $(cat "$LANZADOS_F") + 1 )) > "$LANZADOS_F"; touch "$C/$marca"; (setsid herdr-agente "$nombre" "$cwd" "$brief" --nota "$nota" >>"$C/lanza.log" 2>&1 &)
+}
+# Veredictos de un head: solo la primera línea de cada comentario, como los lee el tren. Un «Arreglo tras VERIFY CHANGES … <sha>»
+# no es veredicto (2026-12-03: un PR se relanzaba como arregla cada 3 h y nunca llegaba al verify).
+veredictos() { gh api "repos/$1/issues/$2/comments" --paginate -q '.[].body|split("\n")[0]' 2>/dev/null | grep -E "^VERIFY (APPROVED|CHANGES|ISSUES|BLOCKED) $3"; }
+politica=; [ -n "${VIGIA_POLITICA:-}" ] && politica=$(timeout 240 bash -c "$VIGIA_POLITICA" 2>/dev/null | grep '^POLICY' | sort -u)
+# PR que ya van en el tren: no se tocan (arreglar un «conflicto» mueve el head y el tren lo suelta; 2026-11-14).
+en_tren=" $([ -n "${VIGIA_EN_TREN:-}" ] && timeout 120 bash -c "$VIGIA_EN_TREN" 2>/dev/null | tr -d '#' | tr '\n' ' ') "
+gh pr list -R $R --state open --json number,headRefOid,isDraft,mergeable,statusCheckRollup -L 100 \
+  -q '.[]|select(.isDraft|not)|[.number,.headRefOid,
+      ([.statusCheckRollup[]|select(.conclusion=="FAILURE" or .conclusion=="TIMED_OUT" or .conclusion=="STARTUP_FAILURE")]|length),
+      ([.statusCheckRollup[]|select(.status!="COMPLETED" and .status!=null)]|length),
+      (.statusCheckRollup|length), .mergeable]|@tsv' 2>/dev/null |
+while IFS=$'\t' read -r pr sha rojos corriendo total conflicto; do
+  s7=${sha:0:7}
+  case "$en_tren" in *" $pr "*) log "#$pr va en el tren: no lo toco"; continue;; esac
+  # Conflicto con main: la CI no corre y un VERIFY no sirve → arreglar primero (mejora 2026-11-13).
+  if [ "$conflicto" = CONFLICTING ]; then lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: CONFLICTO con main; resuélvelo y deja la CI verde." "$pr-$s7.arregla"; continue; fi
+  if [ "$rojos" -gt 0 ] && [ "$corriendo" -eq 0 ]; then lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: CI roja." "$pr-$s7.arregla"; continue; fi
+  [ "$corriendo" -gt 0 ] && continue
+  [ "$total" -eq 0 ] && { log "#$pr $s7 sin checks (revisar a mano)"; continue; }
+  # VERIFY con cambios pedidos (CHANGES/ISSUES) sobre este head → arreglo con los hallazgos, no otro verificador (mejora 2026-11-13).
+  if veredictos "$R" "$pr" "$s7" | tail -1 | grep -qE "^VERIFY (CHANGES|ISSUES)"; then
+    lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: el VERIFY pidió cambios (CHANGES/ISSUES). Lee ese comentario y corrige cada hallazgo; después el vigía pide un VERIFY nuevo." "$pr-$s7.arregla"; continue
+  fi
+  # Sin política (VIGIA_POLITICA vacío) cuenta un VERIFY APPROVED sobre este head; un BLOCKED no decide nada.
+  if [ -z "${VIGIA_POLITICA:-}" ]; then
+    ult=$(veredictos "$R" "$pr" "$s7" | grep -v '^VERIFY BLOCKED' | tail -1)
+    if grep -qE "VERIFY (CHANGES|ISSUES)" <<<"$ult"; then
+      lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: el VERIFY pidió cambios (CHANGES/ISSUES). Lee ese comentario y corrige cada hallazgo; después el vigía pide un VERIFY nuevo." "$pr-$s7.arregla"
+    elif [ -z "$ult" ]; then
+      lanza "verify-$pr-$s7" "$B/verify-pr.md" "Tu PR: #$pr de $R, head $sha." "$pr-$s7.verify"
+    fi
+    continue
+  fi
+  linea=$(grep -m1 "^POLICY #$pr ${sha:0:8} " <<<"$politica")
+  if [ -z "$linea" ] || grep -q 'HOLD' <<<"$linea"; then
+    motivo=$(sed -n 's/.*HOLD: //p' <<<"$linea" | cut -c1-200)
+    lanza "verify-$pr-$s7" "$B/verify-pr.md" "Tu PR: #$pr de $R, head $sha. ${motivo:+La política lo retiene: $motivo. }Tu VERIFY debe contar para la política." "$pr-$s7.verify"
+  fi
+done
+
+# Segundo repo opcional (FLOTA_REPO_WS; sus PR se escriben ws#N: por ejemplo, el repo de las herramientas de la flota).
+# PR verde sin VERIFY sobre su head → verify-ws<pr>-<sha7>; con CHANGES o CI roja → arregla-ws<pr>-<sha7>. Sin política.
+RW=${FLOTA_REPO_WS:-}; CWD_WS=${FLOTA_CWD_WS:-$REPO}
+[ -n "$RW" ] && gh pr list -R $RW --state open --json number,headRefOid,isDraft,statusCheckRollup -L 50 \
+  -q '.[]|select(.isDraft|not)|[.number,.headRefOid,([.statusCheckRollup[]|select(.conclusion=="FAILURE")]|length),([.statusCheckRollup[]|select(.status!="COMPLETED" and .status!=null)]|length)]|@tsv' 2>/dev/null |
+while IFS=$'\t' read -r pr sha rojos corriendo; do
+  s7=${sha:0:7}; [ "$corriendo" -gt 0 ] && continue
+  ult=$(veredictos "$RW" "$pr" "$s7" | grep -v '^VERIFY BLOCKED' | tail -1)
+  if [ "$rojos" -gt 0 ] || grep -qE "VERIFY (CHANGES|ISSUES)" <<<"$ult"; then
+    lanza "arregla-ws$pr-$s7" "$B/arregla-pr.md" "Tu PR: ws#$pr de $RW (el segundo repo, no $R), head $sha: CI roja o VERIFY con cambios. Corrige en su rama." "ws$pr-$s7.arregla" "$CWD_WS"
+  elif [ -z "$ult" ]; then
+    lanza "verify-ws$pr-$s7" "$B/verify-pr.md" "Tu PR: ws#$pr de $RW, head $sha." "ws$pr-$s7.verify" "$CWD_WS"
+  fi
+done
+rm -f "$LANZADOS_F"

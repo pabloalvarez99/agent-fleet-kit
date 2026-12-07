@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# nombre-unico <nombre>: el nombre con que herdr-agente abre un panel verificador, nunca uno que ya existió.
+# El nombre firma el veredicto («verifier: <nombre>»): dos paneles con la misma firma en el mismo PR y head se pisan
+# (2026-11-25: el panel autor lanzó un verificador y vigia-pr lanzó otro para el mismo head, con el mismo nombre,
+# y los dos firmaron igual). Un nombre verify*/revisa*/verifica* ya usado sale con
+# sufijo -2, -3…; los demás nombres salen tal cual. Registra el elegido en NOMBRE_UNICO_LOG (~/.cache/herdr-agente/nombres.log),
+# bajo flock, así que dos lanzamientos a la vez no eligen el mismo. También cuenta como usado lo que ya está en activos.tsv.
+# Imprime el nombre elegido. Salida 0; ≠0 si falta el nombre.
+set -euo pipefail
+n=${1:?uso: nombre-unico <nombre>}
+log=${NOMBRE_UNICO_LOG:-$HOME/.cache/herdr-agente/nombres.log}
+activos=${NOMBRE_UNICO_ACTIVOS:-$HOME/.cache/herdr-agente/activos.tsv}
+[[ $n =~ ^(verify|revisa|verifica) ]] || { echo "$n"; exit 0; }
+mkdir -p "${log%/*}"; touch "$log"
+exec 9>"$log.lock"; flock 9
+# Sin tubería: con pipefail, un «cut | grep -q» que corta temprano da SIGPIPE y el nombre usado pasaba por libre.
+usado() { local f=("$log"); [ -f "$activos" ] && f+=("$activos"); awk -F'\t' -v n="$1" '$2 == n { hay = 1; exit } END { exit !hay }' "${f[@]}"; }
+elegido=$n; i=1
+while usado "$elegido"; do i=$((i + 1)); elegido=$n-$i; done
+printf '%s\t%s\n' "$(date +%FT%T)" "$elegido" >>"$log"
+echo "$elegido"

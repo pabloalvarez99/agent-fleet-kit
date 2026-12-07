@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# brief-lint [--vivos] <brief>…: avisa si un brief es largo o copia reglas comunes. Sale 1 si hay avisos; nunca bloquea un lanzamiento.
+# Lo común vive en reglas-equipo-agentes y en el prompt de herdr-agente: el brief apunta a notas, no lo repite.
+# Exige al menos un puntero a cb (cb l|q|p|b|ctx|pc …): el contexto se lee del cerebro, no se pega.
+# --vivos revisa los briefs de las colas herdr-cola en marcha. Topes: BRIEF_TOPE_LINEAS, BRIEF_TOPE_BYTES.
+set -u
+tope_l=${BRIEF_TOPE_LINEAS:-25}; tope_b=${BRIEF_TOPE_BYTES:-3500}
+comunes='(lee|sigue).{0,30}(reglas-equipo-agentes|pablo-mode)|(nunca|no uses?|sin) subagentes|usa siempre pstack|nadie mira (este|tu) panel|(nunca|no) imprimas secretos|una unidad por sesión|sin sleep, monitor|delegar = panel|trabaja en español'
+if [ "${1:-}" = --vivos ]; then
+  shift
+  mapfile -t vivos < <(ps -eo args | awk '$1=="bash" && $2 ~ /herdr-cola$/ {print $5}' | sort -u)
+  set -- "$@" "${vivos[@]}"
+fi
+[ $# -ge 1 ] || { echo "uso: brief-lint [--vivos] <brief>…" >&2; exit 2; }
+rc=0
+for b; do
+  [ -f "$b" ] || { echo "$b: no existe"; rc=1; continue; }
+  l=$(wc -l <"$b"); c=$(wc -c <"$b")
+  [ "$l" -le "$tope_l" ] || { echo "$b: $l líneas (tope $tope_l)"; rc=1; }
+  [ "$c" -le "$tope_b" ] || { echo "$b: $c bytes (tope $tope_b)"; rc=1; }
+  if h=$(grep -inE "$comunes" "$b"); then
+    while IFS= read -r x; do echo "$b:${x%%:*}: copia una regla común: $(cut -c1-80 <<<"${x#*:}")"; done <<<"$h"
+    rc=1
+  fi
+  grep -qE '(^|[^[:alnum:]_-])cb (l|q|p|b|ctx|pc|e) ' "$b" || { echo "$b: sin puntero a cb (p. ej. «cb l <nota> -s <sección>»): apunta a notas en vez de pegar contexto"; rc=1; }
+done
+exit $rc

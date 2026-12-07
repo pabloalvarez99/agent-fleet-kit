@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# herdr-agente <nombre> <cwd> <archivo-brief> [--model M] [--effort E] [--mcp] [--nota "texto extra para el prompt"] [--reanudar SID] [--p0]
+# --reanudar SID: vuelve la conversación SID con claude --resume (conserva la caché) y le envía solo --nota. Lo usa espera-ci.
+# Liviano por defecto (2026-11-03, gastar menos tokens): sin MCP ni plugins, y con los ajustes de
+# ~/.config/herdr-agente/settings.json si existe (ahí va, por ejemplo, el hook que corta la sesión antes de llenar el contexto). --mcp deja los MCP.
+# Delegar = panel herdr: cada unidad de trabajo corre en su propia pestaña. Abre una pestaña nueva en el workspace actual de herdr,
+# arranca claude ahí (modelo por rol: roles.tsv), acepta los diálogos de inicio y le manda el brief.
+# Imprime «nombre pane estado», o «nombre - pendiente» si la compuerta de carga lo dejó en cola (herdr-pendientes). Leer el resultado: herdr agent read <nombre>; esperar: herdr agent wait <nombre>.
+set -u
+aqui=$(dirname "$(readlink -f "$0")"); inbox=${FLOTA_INBOX:-${XDG_STATE_HOME:-$HOME/.local/state}/flota/INBOX.md}
+uso() { echo "uso: herdr-agente <nombre> <cwd> <archivo-brief> [--model M] [--effort E] [--mcp] [--nota TEXTO] [--reanudar SID] [--p0]" >&2; exit 2; }
+[ $# -ge 3 ] || uso
+nombre=$1; cwd=$2; brief=$3; shift 3; pedido=${HERDR_NOMBRE_PEDIDO:-$nombre} opts=("$@")
+model=claude-opus-5-5; effort=high;  # por defecto; la tabla de roles (rol-de) manda sobre esto y sobre --model/--effort
+ nota=; reanudar=; p0=; liviano=(--strict-mcp-config)
+while [ $# -gt 0 ]; do
+  case $1 in
+    --model) model=${2:?}; shift 2 ;;
+    --effort) effort=${2:?}; shift 2 ;;
+    --nota) nota=${2:?}; shift 2 ;;
+    --mcp) liviano=(); shift ;;
+    --reanudar) reanudar=${2:?}; shift 2 ;;
+    --p0) p0=1; shift ;;
+    *) uso ;;
+  esac
+done
+# Modelo por rol: roles.tsv manda sobre --model/--effort; las colas ya corriendo lo heredan. Sin salida vale lo pedido.
+rol=$(rol-de "$nombre" 2>/dev/null) || rol=
+case $rol in script\ *) ;; ?*) read -r model effort <<<"$rol" ;; esac
+# herdr solo acepta nombres de 1 a 32 caracteres que empiezan con minúscula, con a-z 0-9 - _ (invalid_agent_name, probado el
+# 07-12; antes se veía como «claude no arrancó»). Minúsculas, . → - y, si sobra largo, la base se acorta con -h<md5 de 4>
+# conservando los sufijos de número y de relevo (-2, -e1). El nombre pedido queda en briefs.tsv.
+herdr_nombre() {
+  local n=${1,,} s h b; n=${n//./-}; [ ${#n} -le 32 ] && { echo "$n"; return; }
+  [[ $n =~ (-e?[0-9]{1,2})*$ ]]; s=${BASH_REMATCH[0]}; [ ${#s} -le 12 ] || s=
+  h=-h$(printf %s "$n" | md5sum | cut -c1-4); b=${n:0:${#n}-${#s}}; echo "${b:0:32-${#h}-${#s}}$h$s"
+}
+nombre=$(herdr_nombre "$nombre")
+[[ $nombre =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || { echo "ABORT $nombre: nombre de herdr: empieza con letra, solo a-z 0-9 - _" >&2; exit 2; }
+# Un verificador nunca reutiliza un nombre que ya existió: el nombre firma el veredicto (2026-11-25, dos paneles con
+# la misma firma; nombre-unico). Con --reanudar se conserva el nombre.
+# Un pendiente (herdr-pendientes, HERDR_PENDIENTE=1) ya trae su nombre final.
+if [ -z "$reanudar${HERDR_PENDIENTE:-}" ] && [ -x "$aqui/nombre-unico" ]; then
+  herdr agent get "$nombre" >/dev/null 2>&1 && { echo "ABORT $nombre: ya hay un agente con ese nombre (herdr agent list)" >&2; exit 1; }
+  unico=$("$aqui/nombre-unico" "$nombre") && [ "$unico" != "$nombre" ] && { echo "AVISO $nombre: ya existió; abro $unico" >&2; nombre=$(herdr_nombre "$unico"); }
+fi
+firma=; [[ $nombre =~ ^(verify|revisa|verifica) ]] && firma=" Tu nombre de verificador es $nombre: firma el veredicto con él («verifier: $nombre»), no con el nombre del brief; después de publicar, comprueba que el comentario sea tuyo (cuerpo y hora)."
+[ -d "$cwd" ] && cwd=$(realpath -e "$cwd") || { echo "ABORT $nombre: cwd no existe: $cwd" >&2; exit 2; }
+# En $HOME Claude se queda en el diálogo de confianza de carpeta y la sesión aborta (2026-11-11/13): se pide otra carpeta.
+[ "$cwd" = "$HOME" ] && { echo "ABORT $nombre: cwd es \$HOME (diálogo de confianza de carpeta); usa la carpeta de un proyecto" >&2; exit 2; }
+brief=$(realpath -e "$brief" 2>/dev/null) && [ -f "$brief" ] || { echo "ABORT $nombre: brief no existe" >&2; exit 2; }
+# Arranque liviano: sin-herramientas lista las herramientas que un panel no usa (−45 % de tokens de arranque, medido); Haiku además va con settings-rutina.json.
+# Revertir: renombrar sin-herramientas o settings-rutina.json.
+conf=${HERDR_AGENTE_CONF:-$HOME/.config/herdr-agente}; ajustes=$conf/settings.json
+[[ $model == *haiku* && -f $conf/settings-rutina.json ]] && ajustes=$conf/settings-rutina.json
+[ -f "$ajustes" ] || ajustes=
+# Lo común a todos los briefs (reglas del equipo, cómo decidir sin preguntar) va una sola vez, en prompt-comun, y no en cada brief.
+comun=$(tr '\n' ' ' 2>/dev/null <"$conf/prompt-comun" | sed 's/ *$//')
+fuera=$(tr -d ' \n' 2>/dev/null <"$conf/sin-herramientas")
+# Rol sin modelo: corre el script, sin pestaña ni sesión. El brief no se usa.
+if [[ $rol == script\ * ]]; then
+  log=$HOME/.cache/herdr-agente-$nombre.log; ${rol#script } >"$log" 2>&1; rc=$?
+  echo "$nombre script $([ $rc = 0 ] && echo ok || echo "falla-$rc") $log"; exit $rc
+fi
+# Freno del cupo (2026-12-06: gastar el cupo semanal entero antes del reinicio, sin quedarse sin cupo antes).
+# HERDR_CUOTA es un medidor: «$HERDR_CUOTA --estado» imprime una línea con estado=normal|frenar|parar y reinicio=<hora>.
+# frenar = al ritmo de las últimas horas el cupo se acaba antes del reinicio; parar = solo queda la reserva del orquestador.
+# En frenar solo abren el orquestador (orq*), prod-*, verify* (los PR que ya están en la fila), los P0 (--p0) y las
+# reanudaciones, que cierran lo abierto; en parar, solo el orquestador y prod-*. Sin medidor o sin medición abre igual.
+# Un rechazo sale 75, queda en ~/.cache/herdr-agente/cuota-rechazos.log y avisa en la bandeja una vez por estado y reinicio.
+if [ -n "${HERDR_CUOTA:-}" ]; then
+  cuota=$("$HERDR_CUOTA" --estado 2>/dev/null)
+  cupo=$(grep -oE ' estado=(frenar|parar)' <<<"$cuota" | cut -d= -f2); rechazo=
+  case $cupo in
+    frenar) pasan='el orquestador, prod-*, verify*, --p0 y --reanudar'
+            [[ $nombre =~ ^(orq|prod-|verify|verifica|revisa) ]] || [ -n "$p0$reanudar" ] || rechazo=1 ;;
+    parar) pasan='el orquestador y prod-*'; [[ $nombre =~ ^(orq|prod-) ]] || rechazo=1 ;;
+  esac
+  if [ -n "$rechazo" ]; then
+    d=$HOME/.cache/herdr-agente; mkdir -p "$d" "${inbox%/*}"
+    echo "$(date '+%F %H:%M') $nombre rechazado en $cupo: $cuota" >>"$d/cuota-rechazos.log"
+    marca="$cupo $(grep -oE 'reinicio=[^ ]+' <<<"$cuota")"
+    ( flock 8; [ "$(cat "$d/cuota-aviso" 2>/dev/null)" = "$marca" ] && exit 0; echo "$marca" >"$d/cuota-aviso"
+      echo "$(date +%H:%M) herdr-agente: cupo semanal en $cupo; solo abren $pasan. Rechazos: $d/cuota-rechazos.log. Medición: $cuota" >>"$inbox"
+    ) 8>"$d/cuota-aviso.lock"
+    echo "CUPO $nombre: cupo semanal en $cupo ($cuota); no abrí la sesión. Solo abren $pasan." >&2
+    exit 75
+  fi
+fi
+# Compuerta de carga (2026-12-07): con la máquina cargada (carga-ok) el lanzamiento no espera. Queda en
+# ~/.cache/herdr-agente/pendientes/<nombre>.json (uno por brief y nota) y herdr-pendientes (timer de 2 min) lo abre al bajar
+# la carga. Antes esperaba hasta 30 min con quien llamó bloqueado; si moría, el lanzamiento se perdía y quedaba un espera.*.
+# Pasan sin cola: --reanudar, HERDR_CARGA_YA (colas, relevos), los pendientes, flota-/prod-/fix- cuando el remoto del cwd
+# calza con HERDR_SIN_COLA_REMOTO (arreglos a la propia flota) y un verificador si trabajan menos de HERDR_VERIF_CUPO (4).
+# Apagar la compuerta: touch ~/.config/herdr-agente/carga.off.
+reg=$HOME/.cache/herdr-agente/activos.tsv; mkdir -p "${reg%/*}"; clave=$(printf '%s|%s' "$(realpath -m "$brief")" "${nota:-}" | md5sum | cut -c1-12)
+verif_libre() {
+  local v; v=$(herdr agent list 2>/dev/null | jq '[.result.agents[] | select(.agent_status == "working" and ((.name // "") | test("^(verify|verifica|revisa)")))] | length' 2>/dev/null)
+  [ "${v:-0}" -lt "${HERDR_VERIF_CUPO:-4}" ]
+}
+m=; [ -z "$reanudar${HERDR_CARGA_YA:-}${HERDR_PENDIENTE:-}" ] && m=$(carga-ok)
+[ -n "$m" ] && [ -n "${HERDR_SIN_COLA_REMOTO:-}" ] && [[ $nombre =~ ^(flota-|prod-|fix-) ]] && git -C "$cwd" remote get-url origin 2>/dev/null | grep -qE "$HERDR_SIN_COLA_REMOTO" && m=
+[ -n "$m" ] && [[ $nombre =~ ^(verify|verifica|revisa) ]] && verif_libre && m=
+if [ -n "$m" ]; then
+  pd=${reg%/*}/pendientes; mkdir -p "$pd"; exec 7>"$reg.lock"; flock 7
+  for f in "$pd"/*.json; do [ "$(jq -r .clave "$f" 2>/dev/null)" = "$clave" ] && { echo "$(basename "$f" .json) - pendiente"; exit 0; }; done
+  # Mismo nombre con otro brief o nota: no lo pisa (se perdía el primero con rc 0 para los dos). Sale 1 como
+  # «ya hay un agente con ese nombre», así quien llama (espera-ci) lo reintenta.
+  [ -e "$pd/$nombre.json" ] && { echo "ABORT $nombre: ya hay un pendiente con ese nombre (otro brief o nota)" >&2; exit 1; }
+  jq -n --arg m "$m" --arg c "$clave" --arg w "${HERDR_WORKSPACE_ID:-}" --arg p "$pedido" '{epoch: (now | floor), motivo: $m, clave: $c, workspace: $w, pedido: $p, args: $ARGS.positional}' \
+    --args -- "$nombre" "$cwd" "$brief" "${opts[@]}" >"$pd/$nombre.tmp" && mv "$pd/$nombre.tmp" "$pd/$nombre.json"
+  echo "$(date '+%F %H:%M') $nombre pendiente: $m" >>"$pd.log"; echo "$nombre - pendiente"; exit 0
+fi
+herdr agent get "$nombre" >/dev/null 2>&1 && { echo "ABORT $nombre: ya hay un agente con ese nombre (herdr agent list)" >&2; exit 1; }
+# Sin duplicados (2026-11-13): no abrir otra sesión con el mismo brief + nota mientras otra con ese par siga trabajando
+# (antes quedaron 4 sesiones iguales a la vez). Las que usan un brief genérico se distinguen por la nota.
+# Revisar, anotar y recortar el registro va bajo flock (12-06: dos lanzamientos a la vez se pisaban el temporal, uno fallaba
+# con «mv activos.tsv.tmp: No such file» y se perdían filas). El candado se suelta antes de abrir la pestaña.
+# briefs.tsv (nombre, brief, cwd, época, nombre pedido) va bajo el mismo candado: es el registro del nombre largo.
+exec 7>"$reg.lock"; flock 7; touch "$reg"
+while IFS=$'\t' read -r k otro; do
+  [ "$k" = "$clave" ] || continue
+  [ "$(herdr agent get "$otro" 2>/dev/null | jq -r '.result.agent.agent_status // ""')" = working ] && { echo "ABORT $nombre: $otro ya trabaja con el mismo brief y nota" >&2; exit 1; }
+done <"$reg"
+printf '%s\t%s\n' "$clave" "$nombre" >>"$reg"; tail -n 300 "$reg" >"$reg.tmp" && mv "$reg.tmp" "$reg"
+b=${reg%/*}/briefs.tsv; printf '%s\t%s\t%s\t%s\t%s\n' "$nombre" "$brief" "$cwd" "$(date +%s)" "$pedido" >>"$b"; tail -n 2000 "$b" >"$b.tmp" && mv "$b.tmp" "$b"
+exec 7>&-
+
+ws=()
+[ -n "${HERDR_WORKSPACE_ID:-}" ] && ws=(--workspace "$HERDR_WORKSPACE_ID")
+out=$(herdr tab create "${ws[@]}" --cwd "$cwd" --label "$nombre" --no-focus 2>&1)
+pane=$(jq -r '.result.root_pane.pane_id // empty' <<<"$out" 2>/dev/null)
+tab=$(jq -r '.result.tab.tab_id // empty' <<<"$out" 2>/dev/null)
+[ -n "$pane" ] || { echo "ABORT $nombre: herdr tab create falló: $out" >&2; exit 1; }
+# Si algo falla de aquí en adelante, la pestaña es nuestra: se cierra para no dejar basura.
+falla() { echo "ABORT $nombre: $1 (pane $pane)" >&2; herdr tab close "$tab" >/dev/null 2>&1; exit 1; }
+
+# Scope: la shell de la pestaña pasa a ag-<nombre>.scope y lo que la sesión lance nace ahí; herdr-pendientes detiene
+# el scope cuando el agente ya no está en herdr y lo que dejó corriendo (next-server, fake-api, vite) muere con él. Se mueve
+# la misma shell ($$): con «systemd-run --scope -- bash» la pestaña queda con una shell anidada y herdr rechaza agent start
+# (agent_pane_busy, probado el 07-12). Si busctl falla, la sesión arranca igual, fuera del scope.
+sleep 1; herdr pane run "$pane" "systemctl --user stop ag-$nombre.scope 2>/dev/null; busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' ag-$nombre.scope fail 2 PIDs au 1 \$\$ CollectMode s inactive-or-failed 0 >/dev/null" >/dev/null 2>&1
+# El servidor herdr se arrancó dentro de una sesión Claude y cada panel hereda su entorno (CLAUDECODE,
+# CLAUDE_CODE_SESSION_ID…): sin limpiarlo, el agente nuevo se cree sesión hija y no guarda transcripción.
+sleep 1
+herdr pane run "$pane" "unset CLAUDECODE \$(compgen -e CLAUDE_); export HERDR_AGENTE_NOMBRE=$(printf %q "$nombre") HERDR_AGENTE_BRIEF=$(printf %q "$brief") HERDR_AGENTE_CWD=$(printf %q "$cwd")" >/dev/null 2>&1; sleep 1
+for try in 1 2 3 4 5; do
+  herdr agent start "$nombre" --kind claude --pane "$pane" --timeout 60000 -- \
+    ${reanudar:+--resume "$reanudar"} --dangerously-skip-permissions --model "$model" --effort "$effort" \
+    ${ajustes:+--settings "$ajustes"} ${fuera:+--disallowedTools "$fuera"} "${liviano[@]}" >/dev/null 2>&1
+  sleep 3; herdr agent get "$nombre" >/dev/null 2>&1 && break
+  herdr pane send-keys "$pane" enter >/dev/null 2>&1; sleep 5
+done
+herdr agent get "$nombre" >/dev/null 2>&1 || falla "claude no arrancó"
+# Registro de dueños (vigia-pr salta el PR mientras el dueño viva): la nota «Tu PR: #N» lo anota.
+command -v pr-dueno >/dev/null && { pr-dueno --de-nota "$nombre" "${nota:-}" >&2 || true; }
+
+# Diálogos de inicio: se aceptan hasta ver el pie «bypass permissions on».
+listo=0
+for i in $(seq 1 ${HERDR_ARRANQUE_VUELTAS:-60}); do   # 3 min: en carpetas enormes Claude tarda >75 s en pintar (2026-11-13)
+  # Panel angosto: el pie sale recortado («⏵⏵ bypass       · …») y los diálogos parten líneas; se aplana antes de buscar.
+  v=$(herdr agent read "$nombre" --source visible 2>/dev/null); vp=$(tr -s ' \n' ' ' <<<"$v")
+  if grep -qE "⏵⏵ ?bypass|bypass permissions on" <<<"$vp"; then listo=1; break
+  elif grep -qE "trust this folder|Do you trust the files" <<<"$vp"; then
+    herdr agent send-keys "$nombre" enter >/dev/null 2>&1   # 1.ª opción = confiar; «down» elegiría «No, exit»
+  elif grep -qE "Allow external CLAUDE.md|Make auto mode your default|Bypass Permissions mode|Flicker-free output|Not now" <<<"$vp"; then
+    herdr agent send-keys "$nombre" down enter >/dev/null 2>&1
+  fi
+  sleep 3
+done
+[ $listo = 1 ] || { mkdir -p "$HOME/.cache/herdr-agente"; printf '%s\n' "$v" >"$HOME/.cache/herdr-agente/dialogo.$nombre.txt"
+  falla "no llegó al prompt (diálogo de inicio sin resolver; pantalla en ~/.cache/herdr-agente/dialogo.$nombre.txt)"; }
+
+if [ -n "$reanudar" ]; then
+  [ -n "$nota" ] || falla "--reanudar necesita --nota"
+  herdr agent prompt "$nombre" "$nota" >/dev/null 2>&1
+else
+herdr agent prompt "$nombre" "Lee $brief y cúmplelo completo en $cwd, de forma autónoma. Nadie mira este panel: no esperes respuestas humanas.${comun:+ $comun} Al terminar responde con el reporte que pide el brief.${firma}${nota:+ $nota}" >/dev/null 2>&1
+fi
+# Con carga el prompt a veces queda escrito sin enviar: Enter hasta que el agente trabaje.
+for i in 1 2 3; do
+  sleep 10
+  st=$(herdr agent get "$nombre" 2>/dev/null | jq -r '.result.agent.agent_status // ""')
+  [ "$st" = idle ] || break
+  herdr agent send-keys "$nombre" enter >/dev/null 2>&1
+done
+[ -z "$reanudar" ] && { brief-lint "$brief" >>"$HOME/.cache/brief-lint.log" 2>&1 || echo "brief-lint: avisos en $brief (brief-lint <brief>)" >&2; }
+echo "$nombre $pane $(herdr agent get "$nombre" 2>/dev/null | jq -r '.result.agent.agent_status // "sin-agente"')"

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# pr-dueno: registro de dueños de PR (2026-11-30). vigia-pr salta un PR cuyo dueño registrado sigue vivo en herdr.
+#   pr-dueno <pr> [sesión] [--forzar]   anota la sesión (por defecto $HERDR_AGENTE_NOMBRE) como dueña; <pr> = 3801, o ws473 para el PR 473 de un segundo repo
+#   pr-dueno --de-nota <sesión> <nota>   lo usa herdr-agente: anota si la nota dice «Tu PR: #N» (o «Tu PR: ws#N»)
+#   pr-dueno --quien <pr>         imprime el dueño registrado (sale 1 si no hay)
+# Registro: $PR_DUENOS, por defecto ~/.local/state/flota/pr-duenos.tsv (pr<TAB>sesión), una fila por PR; la última anotación manda.
+# No pisa (2026-12-04): si el dueño registrado es otra sesión «working» en herdr, sale 3 sin anotar.
+# Un dueño idle/done o que ya no existe sí se reemplaza (relevos). --forzar o PR_DUENO_FORZAR=1 lo salta; --de-nota anota y avisa en stderr.
+set -euo pipefail
+F=${PR_DUENOS:-${XDG_STATE_HOME:-$HOME/.local/state}/flota/pr-duenos.tsv}
+uso() { echo "uso: pr-dueno <pr> [sesión] [--forzar] | --de-nota <sesión> <nota> | --quien <pr>" >&2; exit 2; }
+quien() { awk -F'\t' -v p="$1" '$1==p{s=$2} END{if(s=="")exit 1; print s}' "$F" 2>/dev/null; }
+estado() { herdr agent list 2>/dev/null | jq -r --arg n "$1" 'first(.result.agents[]|select(.name==$n)|.agent_status)//empty' 2>/dev/null || true; }
+anota() { local pr=${1#\#} s=$2 aviso=$3 d
+  [[ $pr =~ ^(ws)?[0-9]+$ && $s =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || uso   # guion inicial = opción mal escrita, no sesión (2026-12-06: «--ver» quedó anotado como dueño de un PR)
+  mkdir -p "${F%/*}"; exec 8>"$F.lock"; flock 8; touch "$F"
+  d=$(quien "$pr") || d=
+  if [ -n "$d" ] && [ "$d" != "$s" ] && [ "$forzar" != 1 ] && [ "$(estado "$d")" = working ]; then
+    if [ "$aviso" = 1 ]; then echo "pr-dueno: aviso: #$pr era de $d, que sigue «working» en herdr; queda $s." >&2
+    else echo "pr-dueno: #$pr ya tiene dueño trabajando ($d, «working» en herdr); no lo piso. Relevo a propósito: --forzar o PR_DUENO_FORZAR=1." >&2; exit 3; fi
+  fi
+  { awk -F'\t' -v p="$pr" '$1!=p' "$F"; printf '%s\t%s\n' "$pr" "$s"; } >"$F.tmp.$$" && mv "$F.tmp.$$" "$F"
+  echo "pr-dueno: #$pr → $s"; }
+forzar=${PR_DUENO_FORZAR:-0}; args=()
+for a in "$@"; do if [ "$a" = --forzar ]; then forzar=1; else args+=("$a"); fi; done
+set -- ${args[@]+"${args[@]}"}
+case ${1:-} in
+  --quien) [ -n "${2:-}" ] || uso; quien "${2#\#}" ;;
+  --de-nota) [ $# -eq 3 ] || uso
+    [[ $3 =~ Tu\ PR:\ (ws)?#?([0-9]+) ]] && anota "${BASH_REMATCH[1]}${BASH_REMATCH[2]}" "$2" 1 || true ;;
+  ''|-*) uso ;;
+  *) [ $# -le 2 ] || uso; anota "$1" "${2:-${HERDR_AGENTE_NOMBRE:?pr-dueno: falta la sesión (no hay HERDR_AGENTE_NOMBRE)}}" 0 ;;
+esac

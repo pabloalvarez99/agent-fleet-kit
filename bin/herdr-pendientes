@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# herdr-pendientes: abre los paneles que herdr-agente dejó en ~/.cache/herdr-agente/pendientes/ porque la compuerta de carga
+# estaba cerrada (2026-12-07). Corre cada 2 min (systemd/herdr-pendientes.timer). Con carga-ok abierto lanza hasta
+# HERDR_PENDIENTES_VUELTA (2) por vuelta: primero verify*, después los más viejos. Usa HERDR_PENDIENTE=1, sin compuerta ni
+# nombre-unico, porque el nombre ya es el final. Lo que no arranca sale de la cola con una línea en el INBOX. Uno que pasa
+# 45 min esperando avisa una vez. Además detiene los ag-<nombre>.scope de más de 10 min cuyo agente ya no está en herdr, y
+# con ellos lo que la sesión dejó corriendo. Nunca lo hace si herdr agent list falla o viene vacía.
+set -u
+pd=$HOME/.cache/herdr-agente/pendientes; log=$pd.log; inbox=${FLOTA_INBOX:-${XDG_STATE_HOME:-$HOME/.local/state}/flota/INBOX.md}; ahora=$(date +%s)
+mkdir -p "$pd" "${inbox%/*}"; exec 9>"$pd.lock"; flock -n 9 || exit 0
+lanzados=0
+for f in $(for f in "$pd"/*.json; do [ -e "$f" ] || continue
+             printf '%s\t%s\t%s\n' "$([[ ${f##*/} =~ ^(verify|verifica|revisa) ]] && echo 0 || echo 1)" "$(jq -r '.epoch // 0' "$f")" "$f"
+           done | sort -k1,1n -k2,2n | cut -f3); do
+  n=$(basename "$f" .json); min=$(( (ahora - $(jq -r '.epoch // 0' "$f")) / 60 ))
+  if [ "$min" -ge "${HERDR_PENDIENTES_AVISO_MIN:-45}" ] && [ "$(jq -r '.avisado // 0' "$f")" = 0 ]; then
+    echo "$(date +%H:%M) herdr-pendientes: $n lleva $min min en la cola de carga ($(jq -r .motivo "$f")); sigue esperando" >>"$inbox"
+    jq '.avisado = 1' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  fi
+  [ "$lanzados" -lt "${HERDR_PENDIENTES_VUELTA:-2}" ] && carga-ok >/dev/null || continue
+  mapfile -d '' -t args < <(jq -j '.args[] + "\u0000"' "$f"); ws=$(jq -r '.workspace // ""' "$f"); pedido=$(jq -r '.pedido // ""' "$f"); rm -f "$f"
+  if out=$(env HERDR_PENDIENTE=1 ${ws:+HERDR_WORKSPACE_ID=$ws} ${pedido:+HERDR_NOMBRE_PEDIDO=$pedido} "$(dirname "$(readlink -f "$0")")/herdr-agente" "${args[@]}" 2>&1); then
+    lanzados=$((lanzados + 1)); echo "$(date '+%F %H:%M') $n lanzado tras $min min: ${out##*$'\n'}" >>"$log"
+  else
+    echo "$(date '+%F %H:%M') $n falló: ${out:0:300}" >>"$log"
+    echo "$(date +%H:%M) herdr-pendientes: $n no arrancó desde la cola de carga y salió de ella: ${out:0:160}" >>"$inbox"
+  fi
+done
+vivos=$(herdr agent list 2>/dev/null | jq -r '.result.agents[].name // empty' 2>/dev/null)
+[ -n "$vivos" ] || exit 0
+up=$(cut -d. -f1 /proc/uptime)
+for u in $(systemctl --user list-units --type=scope --plain --no-legend 'ag-*' 2>/dev/null | awk '{print $1}'); do
+  n=${u#ag-}; n=${n%.scope}; grep -qxF "$n" <<<"$vivos" && continue
+  t=$(systemctl --user show -P ActiveEnterTimestampMonotonic "$u" 2>/dev/null)
+  [ $(( up - ${t:-0} / 1000000 )) -ge $(( ${HERDR_SCOPE_MIN:-10} * 60 )) ] || continue
+  systemctl --user stop "$u" && echo "$(date '+%F %H:%M') detuve $u: su agente ya no está en herdr" >>"$log"
+done

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# carga-ok: compuerta de carga antes de abrir una sesión de agente.
+# Sale 0 si la máquina está tranquila; si no, sale 1 e imprime el motivo. Mismo idioma que el guardián de los runners de CI:
+# el guardián aparca runners con carga ≥ PARK_LOAD (CPUS*3/2) o calor ≥ PARK_C (85) y solo los reactiva con carga < RESUME_LOAD
+# (CPUS) y temperatura < RESUME_C (80). Lanzar una sesión con la máquina fuera de esa zona de reanudación es empujarla al aparcado,
+# por eso la compuerta cierra cuando load1 ≥ RESUME_LOAD o la temperatura ≥ RESUME_C (o load5 ≥ RESUME_LOAD: carga sostenida).
+# Apagado en un paso: touch ~/.config/herdr-agente/carga.off (borrarlo la reactiva). CARGA_OFF=1 también apaga.
+# Pruebas: CARGA_LOADAVG=<archivo tipo /proc/loadavg> CARGA_TEMP=<archivo en milésimas de °C> CARGA_CPUS=<n>.
+conf=${HERDR_AGENTE_CONF:-$HOME/.config/herdr-agente}
+# Tope de agentes: AGENTES_MAX, solo si se define. Por defecto no hay tope: frenan la carga, la temperatura y el cupo.
+trab=$(herdr agent list 2>/dev/null | jq '[.result.agents[]|select(.agent_status=="working")]|length' 2>/dev/null || echo 0)
+[ "${trab:-0}" -ge "${AGENTES_MAX:-999}" ] && { echo "$trab agentes trabajando ≥ ${AGENTES_MAX:-999}"; exit 1; }
+# Modo de carga sostenida (2026-11-26): con $conf/carga.limites (contenido: tope de carga 5 min,
+# por defecto 55) la compuerta mira solo la carga sostenida y la memoria (load15 < 60 y disponible > 10 GB), sin temperatura.
+if [ -e "$conf/carga.limites" ] && [ "${CARGA_OFF:-0}" != 1 ]; then
+  read -r _ c5 _ _ <"${CARGA_LOADAVG:-/proc/loadavg}"; lim=$(tr -dc 0-9 <"$conf/carga.limites"); lim=${lim:-55}
+  mem=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
+  [ "${c5%.*}" -ge "$lim" ] && { echo "carga 5 min $c5 ≥ $lim"; exit 1; }
+  [ "$mem" -lt "${CARGA_MEM_MIN_GB:-10}" ] && { echo "memoria disponible ${mem} GB < ${CARGA_MEM_MIN_GB:-10}"; exit 1; }
+  exit 0
+fi
+{ [ -e "$conf/carga.off" ] || [ "${CARGA_OFF:-0}" = 1 ]; } && exit 0
+cpus=${CARGA_CPUS:-$(nproc)}
+resume_load=${RESUME_LOAD:-$cpus}; resume_c=${RESUME_C:-80}
+read -r l1 l5 _ <"${CARGA_LOADAVG:-/proc/loadavg}"
+tf=${CARGA_TEMP:-}
+if [ -z "$tf" ]; then
+  for d in /sys/class/hwmon/hwmon*; do [ "$(cat "$d/name" 2>/dev/null)" = k10temp ] && { tf=$d/temp1_input; break; }; done
+fi
+t=; [ -n "$tf" ] && t=$(( $(cat "$tf" 2>/dev/null || echo 0) / 1000 ))   # sin sensor: manda solo la carga, como el guardián
+motivo=
+[ "${l1%.*}" -ge "$resume_load" ] && motivo="carga 1 min $l1 ≥ $resume_load"
+[ -z "$motivo" ] && [ "${l5%.*}" -ge "$resume_load" ] && motivo="carga 5 min $l5 ≥ $resume_load"
+[ -z "$motivo" ] && [ -n "$t" ] && [ "$t" -ge "$resume_c" ] && motivo="temperatura ${t} °C ≥ $resume_c"
+[ -z "$motivo" ] && exit 0
+echo "$motivo"; exit 1

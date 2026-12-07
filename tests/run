@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# tests/run [filtro]: corre cada prueba del kit y resume. Sale ≠0 si alguna falla. No toca herdr ni GitHub: todo es falso.
+set -u; cd "$(dirname "$0")" || exit 2; f=0; n=0
+for t in *.test.sh *.test.py; do
+  [ -e "$t" ] || continue; case $t in *"${1:-}"*) ;; *) continue ;; esac
+  n=$((n + 1)); out=$(mktemp)
+  if case $t in *.py) python3 "$t" ;; *) bash "$t" ;; esac >"$out" 2>&1; then
+    echo "ok   $t ($(grep -cE '^ok |\.\.\. ok$' "$out") comprobaciones)"
+  else echo "FAIL $t"; grep -vE '^ok ' "$out" | tail -15 | sed 's/^/     /'; f=$((f + 1)); fi
+  rm -f "$out"
+done
+echo; echo "$n pruebas, $f con fallas"; [ "$f" = 0 ]
