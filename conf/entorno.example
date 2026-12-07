@@ -14,3 +14,4 @@ FLOTA_CWD=/home/usuario/src/app
 #VIGIA_DIAGNOSTICOS=/home/usuario/diagnosticos-ci
 #HERDR_CUOTA=/home/usuario/bin/mi-medidor-de-cupo
 #HERDR_SIN_COLA_REMOTO=acme/tools
+#CI_STATE_NON_GATING_PATHS=.github/workflows/nightly.yml

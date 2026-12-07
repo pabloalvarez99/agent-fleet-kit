@@ -1,0 +1,8 @@
+[Unit]
+Description=espera-ci: despierta las esperas de CI, sin modelo (apagar: systemctl --user disable --now espera-ci.timer)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/flota/entorno
+# La foto de los PR se pide solo si hay esperas: sin esperas, el tick no consulta a GitHub.
+ExecStart=/bin/bash -lc '[ -z "$(espera-ci lista)" ] || foto-prs; espera-ci tick'

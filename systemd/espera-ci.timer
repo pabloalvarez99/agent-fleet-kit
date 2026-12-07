@@ -1,0 +1,10 @@
+[Unit]
+Description=Revisa las esperas de CI cada 60 s, sin modelo
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""ci-state <owner/repo> <40-hex sha> [--rerun-cancelled]: has CI finished green on that exact head?
+
+Reads the GitHub Actions runs of the head. Only gating runs count: a run started by workflow_dispatch, schedule or
+repository_dispatch, of a workflow in CI_STATE_NON_GATING_PATHS (a nightly emulator suite, say), or of a
+workflow whose name says «advisory» (never a required check) is ignored,
+never rerun, and printed as «IGNORED\t<run id>\t<name> (<event>, <STATUS>)». Per workflow and event only the newest gating run counts
+(its jobs already show its last attempt). Prints one line per job, «<STATE>\t<run id>\t<job name>»,
+then a summary line.
+Exit 0: at least one run; every run completed with conclusion success, skipped or neutral; every job the same; a run
+with no job counts only when the run itself was skipped.
+Exit 1: something is cancelled, pending, failed, or there is no gating run at all (the summary says which).
+Exit 2: GitHub could not be read. A 502, 503 or 504 from GitHub is retried up to 3 times (waits of 5, 10 and 20 s): GitHub
+answers with intermittent 502s that can last half a minute (2026-10-19), and that used to make the merge gate refuse
+PRs that were already approved.
+--rerun-cancelled: for each newest run with a cancelled job, ask GitHub to rerun its failed and cancelled jobs (CI is never
+left idle). Printed as «RERUN <run id>». A run still in progress is left alone.
+Environment: CI_STATE_NON_GATING_PATHS (workflow paths, comma-separated). For tests: GH (the gh CLI) and
+CI_STATE_RETRY_WAIT_S (first wait before a retry, 5; it doubles)."""
+import json, os, re, subprocess, sys, time
+
+GH = os.environ.get("GH", "gh")
+GREEN = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+# Events that only a person or a timer starts: such a run never holds a merge. An unknown event stays gating.
+NON_GATING_EVENTS = {"workflow_dispatch", "schedule", "repository_dispatch"}
+# Workflows that are non-gating whatever their trigger (the emulator suite is manual/nightly by design).
+NON_GATING_PATHS = {p.strip() for p in os.environ.get("CI_STATE_NON_GATING_PATHS", "").split(",") if p.strip()}
+
+
+# A workflow that names itself advisory never holds a merge, whatever its trigger; nor does a job whose name ends in
+# «advisory)» inside a gating workflow (2026-10-19).
+ADVISORY = re.compile(r"\badvisory\b", re.I)
+ADVISORY_JOB = re.compile(r"advisory\)$", re.I)
+
+
+def gating(run: dict) -> bool:
+    return (run.get("event") not in NON_GATING_EVENTS and str(run.get("path") or "").split("@")[0] not in NON_GATING_PATHS
+            and not ADVISORY.search(str(run.get("name") or "")))
+
+
+# gh prints «HTTP 502» (or 503, 504) on stderr when GitHub's gateway fails; any other error is final.
+TRANSIENT = re.compile(r"HTTP 50[234]\b")
+RETRIES = 3
+
+
+def api(path: str) -> list:
+    wait = float(os.environ.get("CI_STATE_RETRY_WAIT_S", "5"))
+    for attempt in range(RETRIES + 1):
+        r = subprocess.run([GH, "api", "--paginate", path], capture_output=True, text=True, timeout=120)
+        if not r.returncode or attempt == RETRIES or not TRANSIENT.search(r.stderr or ""):
+            break
+        time.sleep(wait * 2 ** attempt)
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip()[:120])
+    # --paginate prints one JSON document per page.
+    pages, dec, text, i = [], json.JSONDecoder(), r.stdout.strip(), 0
+    while i < len(text):
+        doc, i = dec.raw_decode(text, i)
+        pages.append(doc)
+        while i < len(text) and text[i].isspace():
+            i += 1
+    return pages
+
+
+def main(argv: list[str]) -> int:
+    args = [a for a in argv if not a.startswith("--")]
+    rerun = "--rerun-cancelled" in argv
+    if len(args) != 2 or not re.fullmatch(r"[\w.-]+/[\w.-]+", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[1]):
+        print(__doc__.split("\n\n")[0], file=sys.stderr)
+        return 64
+    repo, sha = args
+    try:
+        runs = [run for page in api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") for run in page.get("workflow_runs", [])]
+        newest: dict[tuple, dict] = {}
+        ignored: dict[tuple, dict] = {}
+        for run in runs:
+            if not gating(run):
+                key = (run.get("workflow_id"), run.get("event"))
+                if key not in ignored or run.get("run_number", 0) > ignored[key].get("run_number", 0):
+                    ignored[key] = run
+                continue
+            key = (run.get("workflow_id"), run.get("event"))
+            if key not in newest or run.get("run_number", 0) > newest[key].get("run_number", 0):
+                newest[key] = run
+        bad, lines, cancelled_runs = [], [], []
+        for run in sorted(newest.values(), key=lambda r: r.get("id", 0)):
+            rid = run.get("id")
+            conclusion = str(run.get("conclusion") or "").upper()
+            jobs = [j for page in api(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=50") for j in page.get("jobs", [])]
+            state_of = lambda j: str(j.get("conclusion") or j.get("status") or "pending").upper()
+            only_advisory = bool(jobs) and all(state_of(j) in GREEN for j in jobs if not ADVISORY_JOB.search(str(j.get("name"))))
+            if run.get("status") != "completed":  # even when only advisory jobs are open: later jobs may not exist yet
+                bad.append(f"run {rid} ({run.get('name')}) {str(run.get('status')).upper()}")
+            elif conclusion not in GREEN and not only_advisory:  # a finished run red only on advisory jobs passes
+                # The run's own word counts too: startup_failure (a broken workflow file) or action_required has no job.
+                bad.append(f"run {rid} ({run.get('name')}) {conclusion or 'NO CONCLUSION'}")
+            if not jobs and run.get("status") == "completed" and conclusion != "SKIPPED" and conclusion in GREEN:
+                bad.append(f"run {rid} ({run.get('name')}) has no job")
+            for job in jobs:
+                state = state_of(job)
+                if ADVISORY_JOB.search(str(job.get("name"))):
+                    lines.append(f"IGNORED\t{rid}\t{job.get('name')} ({state}, advisory)")
+                    continue
+                lines.append(f"{state}\t{rid}\t{job.get('name')}")
+                if state not in GREEN:
+                    bad.append(f"{job.get('name')}={state}")
+                    if state == "CANCELLED" and run.get("status") == "completed" and rid not in cancelled_runs:
+                        cancelled_runs.append(rid)
+        # A repository with no workflow at all has no CI to wait for; one with workflows and no run on
+        # this head has not started CI yet.
+        configured = None if runs else sum(page.get("total_count", 0) for page in api(f"repos/{repo}/actions/workflows?per_page=1")[:1])
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"ci-state: cannot read {repo} {sha[:8]}: {error}", file=sys.stderr)
+        return 2
+    if configured == 0:
+        print(f"NO CI CONFIGURED: {repo} has no Actions workflow; nothing to wait for on {sha[:8]}")
+        return 0
+    for line in lines:
+        print(line)
+    for run in sorted(ignored.values(), key=lambda r: r.get("id", 0)):
+        print(f"IGNORED\t{run.get('id')}\t{run.get('name')} ({run.get('event')}, {str(run.get('conclusion') or run.get('status')).upper()})")
+    if not newest:
+        bad.append(f"no {'gating ' if ignored else ''}Actions run on {sha[:8]}")
+    if rerun:
+        for rid in cancelled_runs:
+            r = subprocess.run([GH, "run", "rerun", str(rid), "--failed", "-R", repo], capture_output=True, text=True, timeout=60)
+            print(f"RERUN {rid}" if r.returncode == 0 else f"RERUN-FAILED {rid}: {(r.stderr or r.stdout).strip()[:80]}")
+    if bad:
+        print("NOT FINISHED GREEN: " + "; ".join(bad[:8]) + (f" (+{len(bad) - 8} more)" if len(bad) > 8 else ""))
+        return 1
+    print(f"FINISHED GREEN: {len(lines)} job(s) in {len(newest)} run(s) on {sha[:8]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

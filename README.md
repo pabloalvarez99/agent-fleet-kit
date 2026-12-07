@@ -1,12 +1,12 @@
 # agent-fleet-kit
 
-The launch, ownership and watchdog scripts from a fleet of Claude Code agents that ships to production.
+The launch, ownership, watchdog and wait scripts from a fleet of Claude Code agents that ships to production.
 
 I run a fleet of Claude Code agents that builds and operates a security platform. It merged 3,630 pull requests in 82 days, and [my profile](https://github.com/pabloalvarez99) says how that was counted. The agents write the code. These scripts are part of the system they work inside: how an agent starts, who owns a pull request, and who picks it up when nobody does.
 
 They are the scripts that run in production, with the product's repository and paths turned into configuration. Parts that depend on tools not published here were removed, and the header of each script says what it expects.
 
-None of them asks a model anything. The decisions are made by bash, `gh` and `jq`.
+None of them asks a model anything. The decisions are made by bash, Python, `gh` and `jq`.
 
 ## What a round looks like
 
@@ -36,6 +36,9 @@ The agent that wrote a change is never the one that approves it. A verifier is a
 | `nombre-unico` | Gives a verifier a name that was never used before. |
 | `pr-dueno` | The registry of who owns each pull request. |
 | `vigia-pr` | The watchdog in the diagram. |
+| `espera-ci` | Lets an agent end its turn while CI runs. A 60-second timer wakes the session when CI finishes, and resumes the same conversation only while its prompt cache is still warm. |
+| `ci-state` | The authority on whether CI finished green on one exact head. Only the runs that can hold a merge count. |
+| `foto-prs` | Writes the one-query snapshot of open pull requests that `espera-ci` reads. |
 | `brief-lint` | Warns when a brief is long, repeats the rules every agent already gets, or has no pointer to a note. |
 
 ## Rules the code enforces
@@ -48,6 +51,7 @@ Each rule is in the code next to the date of the failure that produced it.
 - **Launching never waits.** A launch used to wait up to 30 minutes for load to drop, with its caller blocked. If the caller died, the launch was lost. Now the launch becomes a file in a queue and the command returns at once.
 - **The watchdog has a budget per round.** Without one it started about 20 sessions at once on 2026-11-25, and machine load reached 138. The default is two.
 - **The same brief does not run twice.** A launch with the same brief and note as a working session aborts. Since 2026-12-06 the registry is written under `flock`. Two launches had shared one temp file, and a row was lost.
+- **Agents wait on events, not on timers.** An agent that needs CI registers a wait with `espera-ci` and ends its turn, so the wait costs no tokens. The tick has no model. It acts on a result only after seeing it in two different snapshots, and then it asks `ci-state`, which reads the Actions runs of that exact head. The conversation resumes with `claude --resume` only if its last turn was less than 55 minutes ago and its context is at most 150,000 tokens. Otherwise a new session starts with the result in one line.
 - **Quota is rationed by role.** Plug in a meter with `HERDR_CUOTA`. When the weekly quota would run out before its reset, only the orchestrator, production work, verifiers, P0 fixes and resumed sessions may start. Near the end, only the orchestrator and production work.
 - **The role picks the model.** One table, and the first row that matches wins over whatever the launcher asked for.
 - **A brief points to notes.** It has 25 lines at most. What every agent must know lives in one place, and `brief-lint` flags a brief that copies it.
@@ -59,7 +63,7 @@ git clone https://github.com/pabloalvarez99/agent-fleet-kit && cd agent-fleet-ki
 tests/run
 ```
 
-The tests fake herdr, `gh`, the load average and the temperature sensor. They need bash, jq, git and util-linux.
+The tests fake herdr, `gh`, the load average and the temperature sensor. They need bash, jq, git, util-linux and Python 3.
 
 To see what the watchdog would do on a repository, without starting anything:
 
@@ -82,7 +86,7 @@ You need Linux with a systemd user session, [herdr](https://github.com/herdrdev/
 1. Put `bin/` on your `PATH`.
 2. Copy `conf/entorno.example` to `~/.config/flota/entorno` and set the repository and its checkout.
 3. Copy `conf/roles.tsv.example` to `~/.config/herdr-agente/roles.tsv`.
-4. Copy `systemd/*` to `~/.config/systemd/user/`, then run `systemctl --user enable --now vigia-pr.timer herdr-pendientes.timer`.
+4. Copy `systemd/*` to `~/.config/systemd/user/`, then run `systemctl --user enable --now vigia-pr.timer herdr-pendientes.timer espera-ci.timer`.
 
 To start one agent by hand:
 
@@ -94,8 +98,8 @@ herdr-agente arregla-login ~/src/app briefs/arregla-pr.md --nota "Tu PR: #12 de 
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
-| `FLOTA_REPO` | `vigia-pr` | The repository to watch, as `owner/repo`. Required. |
-| `FLOTA_CWD` | `vigia-pr` | The checkout where fixers and verifiers start. Required. |
+| `FLOTA_REPO` | `vigia-pr`, `espera-ci`, `foto-prs` | The repository to watch, as `owner/repo`. Required. |
+| `FLOTA_CWD` | `vigia-pr`, `espera-ci` | The checkout where fixers and verifiers start. Required. |
 | `FLOTA_BRIEFS` | `vigia-pr` | Folder with `arregla-pr.md` and `verify-pr.md`. Defaults to `briefs/`. |
 | `FLOTA_REPO_WS`, `FLOTA_CWD_WS` | `vigia-pr` | An optional second repository. Its pull requests are written `ws#N`. |
 | `FLOTA_INBOX` | `herdr-agente`, `herdr-pendientes` | The file where scripts leave one-line notices for whoever orchestrates. |
@@ -107,14 +111,17 @@ herdr-agente arregla-login ~/src/app briefs/arregla-pr.md --nota "Tu PR: #12 de 
 | `HERDR_CUOTA` | `herdr-agente` | A quota meter. `$HERDR_CUOTA --estado` prints one line with `estado=normal`, `frenar` or `parar`, and `reinicio=<time>`. |
 | `HERDR_VERIF_CUPO` | `herdr-agente` | Verifiers that may work at once before a new one waits for load. Default 4. |
 | `HERDR_SIN_COLA_REMOTO` | `herdr-agente` | A pattern for the git remote of the fleet's own tooling. Fixes to it skip the load queue. |
+| `ESPERAS_DIR`, `ESPERAS_FOTO` | `espera-ci`, `foto-prs` | Where the waits and the snapshot live. Default `~/.local/state/esperas` and `~/.local/state/flota/foto-prs.json`. |
+| `CI_STATE_NON_GATING_PATHS` | `ci-state` | Workflow files that never hold a merge, comma-separated. |
 | `AGENTES_MAX`, `RESUME_C`, `CARGA_OFF` | `carga-ok` | A cap on working agents, the temperature limit in °C, and a switch that opens the gate. |
 
 ## What is not here
 
 - The merge queue and its policy: risk tiers, two verifiers from different model families for high-risk changes, verdicts that carry over a pure rebase. `vigia-pr` has the two hooks it plugs into.
-- `espera-ci`, which lets an agent end its turn while CI runs and resumes the session when CI finishes.
 - The lane for heavy test runs, the verification skills and the memory CLI.
 - The quota meter. The kit has only its contract.
+
+`foto-prs` is the one script written for this kit. In the fleet that snapshot comes from a GitHub cache that every tool shares.
 
 ## The fleet speaks Spanish
 
@@ -126,6 +133,8 @@ The agents are briefed in Spanish, so names, comments and messages are Spanish t
 | dueño | owner |
 | arregla | fix |
 | pendientes | pending launches |
+| espera | wait |
+| foto | snapshot |
 | carga | load |
 | cupo, cuota | budget, quota |
 | frenar, parar | slow down, stop |

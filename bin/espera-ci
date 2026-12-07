@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""espera-ci: la sesión deja su espera de CI y termina; el timer la despierta cuando hay algo que hacer.
+
+espera-ci <pr> --sha SHA --al-despertar TEXTO [--reintentos N] [--plazo MIN]    vuelve esta conversación (o una nueva)
+espera-ci <pr> --sha SHA --lanzar NOMBRE BRIEF [--reintentos N] [--plazo MIN]   sesión distinta, solo con CI verde
+espera-ci lista | cancelar <id> | ahora <id> | tick [--seco]
+
+Imprime «ESPERA <id>»; después la sesión escribe FIN-SESIÓN y termina su turno: esperar no gasta tokens. El tick
+(un timer de 60 s, sin modelo) informa y no decide: el veredicto es de la sesión y la autoridad sobre la CI es ci-state.
+Un resultado cuenta cuando se repite en dos fotos distintas de los PR (foto-prs). Al despertar, la conversación se reanuda
+con claude --resume solo si su caché sigue viva (menos de 55 min desde el último turno) y el contexto no pasa de 150 mil
+tokens; si no, abre una sesión nueva con el resultado en una línea.
+Apagar: touch ~/.config/herdr-agente/sin-esperas (responde error y el brief espera como antes) y
+systemctl --user disable --now espera-ci.timer.
+Entorno: FLOTA_REPO (dueño/repo), FLOTA_CWD (checkout), ESPERAS_DIR, ESPERAS_FOTO, ESPERAS_CI_STATE.
+"""
+import argparse, fcntl, glob, json, os, re, subprocess, sys, time
+
+R = os.environ.get('FLOTA_REPO', '')
+HOME = os.path.expanduser('~')
+RAIZ = os.environ.get('ESPERAS_DIR', f'{HOME}/.local/state/esperas')
+FOTO = os.environ.get('ESPERAS_FOTO', (os.environ.get('XDG_STATE_HOME') or f'{HOME}/.local/state') + '/flota/foto-prs.json')
+APAGADO = os.environ.get('ESPERAS_APAGADO', f'{HOME}/.config/herdr-agente/sin-esperas')
+CI_STATE = os.environ.get('ESPERAS_CI_STATE', os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ci-state'))
+REPO = os.environ.get('FLOTA_CWD') or os.getcwd()
+FOTO_MAX_S = 300
+CACHE_S = 55 * 60
+CONTEXTO_MAX = 150_000
+LANZAR_POR_TICK = 2
+TRAS_RERUN_S = 120
+PLAZO_MIN = 120
+FALLOS_MAX = 3
+
+
+def log(m):
+    os.makedirs(RAIZ, exist_ok=True)
+    with open(f'{RAIZ}/log', 'a') as f:
+        f.write(f"{time.strftime('%F %H:%M')} {m}\n")
+
+
+def guarda(estado, e):
+    d = f'{RAIZ}/{estado}'
+    os.makedirs(d, exist_ok=True)
+    t = f"{d}/.{e['id']}.tmp"
+    with open(t, 'w') as f:
+        json.dump(e, f, ensure_ascii=False)
+    os.replace(t, f"{d}/{e['id']}.json")
+
+
+def mueve(e, de, a):
+    os.makedirs(f'{RAIZ}/{a}', exist_ok=True)
+    os.replace(f"{RAIZ}/{de}/{e['id']}.json", f"{RAIZ}/{a}/{e['id']}.json")
+
+
+def lee(estado):
+    r = []
+    for p in sorted(glob.glob(f'{RAIZ}/{estado}/*.json')):
+        with open(p) as f:
+            r.append(json.load(f))
+    return r
+
+
+# --- Decisiones puras ---
+
+def juzgar(e, foto, ahora):
+    """Estado de la espera según la foto de los PR (foto-prs). Foto vieja o anterior a e['desde']: 'sigue'."""
+    if ahora > e['plazo']:
+        return 'plazo'
+    at = foto.get('at') or {}
+    t = at.get('prs') or 0
+    if t <= e['desde'] or ahora - t > FOTO_MAX_S:
+        return 'sigue'
+    fila = next((p for p in foto.get('prs') or [] if p['number'] == e['pr']), None)
+    if fila is None:
+        return 'cerrado'
+    if fila['head'] != e['sha']:
+        return 'head-cambió'
+    return {'SUCCESS': 'verde', 'FAILURE': 'rojo'}.get(fila.get('checks'), 'sigue')
+
+
+def confirma(e, estado, foto_at):
+    """(actuar, e actualizado). Un resultado cuenta al repetirse en dos fotos distintas; 'plazo' no espera."""
+    if estado == 'sigue':
+        return False, {**e, 'visto': None}
+    if estado == 'plazo':
+        return True, e
+    v = e.get('visto')
+    if v and v['estado'] == estado and v['foto'] != foto_at:
+        return True, e
+    return False, {**e, 'visto': v if v and v['estado'] == estado else {'estado': estado, 'foto': foto_at}}
+
+
+def lee_ci_state(salida, rc):
+    """(estado, jobs, corridas) desde la salida de ci-state, o None si GitHub no respondió o algo sigue en curso."""
+    if rc == 2:
+        return None
+    filas = [l.split('\t') for l in salida.splitlines() if l.count('\t') >= 2 and not l.startswith('IGNORED')]
+    if rc == 0:
+        return 'verde', [], []
+    estados = {f[0] for f in filas}
+    if any(s in ('PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED') for s in estados):
+        return None
+    malos = [f for f in filas if f[0] not in ('SUCCESS', 'SKIPPED', 'NEUTRAL')]
+    if not malos:
+        return None
+    todo_cancelado = all(f[0] == 'CANCELLED' for f in malos)
+    return ('cancelado' if todo_cancelado else 'rojo'), sorted({f[2] for f in malos}), sorted({f[1] for f in malos})
+
+
+def forma(ultimo, contexto, cwd_ok, panel, ahora):
+    """'reanudar' solo si la caché vive y nadie más tiene la conversación. panel: 'muerto' | 'con-marca' | 'ocupado'."""
+    if ultimo is None or contexto is None or not cwd_ok or panel == 'ocupado':
+        return 'nueva'
+    return 'reanudar' if ahora - ultimo < CACHE_S and contexto <= CONTEXTO_MAX else 'nueva'
+
+
+def siguiente(nombre):
+    """Nombre de la sesión de vuelta: x → x-e1 → x-e2. Mantiene el prefijo que usa rol-de."""
+    m = re.fullmatch(r'(.*)-e(\d+)', nombre)
+    return f'{m[1]}-e{int(m[2]) + 1}' if m else f'{nombre}-e1'
+
+
+def resultado(e, estado, jobs):
+    t = f"RESULTADO {e['id']}: PR {e['pr']} head {e['sha'][:7]} estado={estado}"
+    if jobs:
+        t += f"; fallaron: {', '.join(jobs)}"
+    d = e['destino']
+    return f"{t}. {d.get('al_despertar') or 'Confirma con ci-state antes de actuar.'}"
+
+
+# --- Lecturas del sistema ---
+
+def transcript(sid):
+    """(último turno en epoch, tokens de contexto) leídos del transcript, o (None, None)."""
+    ps = glob.glob(f'{HOME}/.claude/projects/*/{sid}.jsonl')
+    if not ps:
+        return None, None
+    ultimo, ctx = os.path.getmtime(ps[0]), None
+    with open(ps[0], 'rb') as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 2_000_000))
+        lineas = f.read().decode('utf-8', 'replace').splitlines()
+    for l in reversed(lineas):
+        if '"usage"' not in l:
+            continue
+        try:
+            u = json.loads(l)['message']['usage']
+        except (ValueError, KeyError, TypeError):
+            continue
+        ctx = u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0) + u.get('cache_creation_input_tokens', 0)
+        break
+    return ultimo, ctx
+
+
+def agentes():
+    s = subprocess.run(['herdr', 'agent', 'list'], capture_output=True, text=True)
+    return json.loads(s.stdout)['result']['agents'] if s.returncode == 0 else None
+
+
+def panel_de(sid, lista):
+    """('muerto'|'con-marca'|'ocupado', tab). Sin lista de herdr: ocupado, para no abrir dos procesos sobre un sid."""
+    if lista is None:
+        return 'ocupado', None
+    a = next((x for x in lista if (x.get('agent_session') or {}).get('value') == sid), None)
+    if a is None:
+        return 'muerto', None
+    if a.get('agent_status') == 'working':
+        return 'ocupado', a.get('tab_id')
+    s = subprocess.run(['herdr', 'agent', 'read', a['pane_id'], '--lines', '15'], capture_output=True, text=True)
+    return ('con-marca' if re.search('FIN-SESIÓN|COLA-VACÍA', s.stdout) else 'ocupado'), a.get('tab_id')
+
+
+def memoria_ok():
+    with open('/proc/meminfo') as f:
+        mb = next(int(l.split()[1]) // 1024 for l in f if l.startswith('MemAvailable'))
+    return mb >= int(os.environ.get('COLA_MEM_MB', 8192))
+
+
+def corre_ci_state(e):
+    s = subprocess.run([CI_STATE, R, e['sha']], capture_output=True, text=True)
+    return lee_ci_state(s.stdout, s.returncode)
+
+
+def relanza(corridas):
+    for r in corridas:
+        subprocess.run(['gh', 'run', 'rerun', r, '--failed'], cwd=REPO, capture_output=True, text=True)
+
+
+def herdr_agente(nombre, cwd, brief, nota, ws, sid=None):
+    a = ['herdr-agente', nombre, cwd, brief, '--nota', nota] + (['--reanudar', sid] if sid else [])
+    env = {**os.environ, **({'HERDR_WORKSPACE_ID': ws} if ws else {})}
+    s = subprocess.run(a, capture_output=True, text=True, env=env)
+    log(f"{nombre}: {'ok' if s.returncode == 0 else 'falla'} {(s.stdout + s.stderr).strip()[:200]}")
+    return s.returncode == 0
+
+
+# --- Tick ---
+
+def despierta(e, estado, jobs, lista):
+    """Lanza lo que corresponda. True si la espera quedó atendida."""
+    d, ahora = e['destino'], time.time()
+    if d['tipo'] == 'lanzar':
+        if estado != 'verde':
+            log(f"{e['id']}: {estado} {','.join(jobs)}; no lanzo {d['nombre']}")
+            return True
+        return herdr_agente(d['nombre'], d['cwd'], d['brief'], resultado(e, estado, jobs), e.get('ws'))
+    ultimo, ctx = transcript(d['sid'])
+    panel, tab = panel_de(d['sid'], lista)
+    como = forma(ultimo, ctx, os.path.isdir(d['cwd']), panel, ahora)
+    nombre = siguiente(d['nombre'])
+    log(f"{e['id']}: {estado}, {como} como {nombre} (panel {panel}, contexto {ctx})")
+    if como == 'reanudar' and panel == 'con-marca':
+        subprocess.run(['herdr', 'tab', 'close', tab], capture_output=True)
+        time.sleep(3)
+    return herdr_agente(nombre, d['cwd'], d['brief'], resultado(e, estado, jobs), e.get('ws'), d['sid'] if como == 'reanudar' else None)
+
+
+def recupera_lanzando(lista):
+    """Lo que quedó en lanzando/ viene de un tick caído: con su agente vivo está hecho; si no, se repite."""
+    nombres = {a.get('name') for a in lista or []}
+    for e in lee('lanzando'):
+        d = e['destino']
+        hecha = d.get('nombre') in nombres if d['tipo'] == 'lanzar' else siguiente(d['nombre']) in nombres
+        mueve(e, 'lanzando', 'hecha' if hecha else 'pendiente')
+
+
+def tick(seco):
+    pendientes = lee('pendiente')
+    if not pendientes and not lee('lanzando'):
+        return 0
+    if not R:
+        sys.exit('espera-ci: falta FLOTA_REPO (dueño/repo) en el entorno del tick')
+    os.makedirs(RAIZ, exist_ok=True)
+    cerrojo = open(f'{RAIZ}/.tick.lock', 'w')
+    try:
+        fcntl.flock(cerrojo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    lista = agentes()
+    if not seco:
+        recupera_lanzando(lista)
+        pendientes = lee('pendiente')
+    try:
+        with open(FOTO) as f:
+            foto = json.load(f)
+    except (OSError, ValueError):
+        foto = {}
+    foto_at, lanzados, ahora = (foto.get('at') or {}).get('prs'), 0, time.time()
+    for e in pendientes:
+        estado = juzgar({**e, 'desde': 0} if e.get('ahora') else e, foto, ahora)
+        actuar, nuevo = confirma(e, estado, foto_at)
+        actuar = actuar or (bool(e.get('ahora')) and estado != 'sigue')
+        if seco:
+            print(f"{e['id']}\t{estado}\t{'actuaría' if actuar else 'espera'}")
+            continue
+        if not actuar:
+            if nuevo != e:
+                guarda('pendiente', nuevo)
+            continue
+        jobs = []
+        if estado in ('verde', 'rojo'):
+            r = corre_ci_state(e)
+            if r is None:
+                guarda('pendiente', {**e, 'visto': None})
+                continue
+            estado, jobs, corridas = r
+            if estado != 'verde' and e['reintentos'] > 0:
+                relanza(corridas)
+                log(f"{e['id']}: {estado}, relanzo {','.join(corridas)}; quedan {e['reintentos'] - 1}")
+                guarda('pendiente', {**e, 'reintentos': e['reintentos'] - 1, 'visto': None, 'desde': ahora + TRAS_RERUN_S})
+                continue
+        if lanzados >= LANZAR_POR_TICK or not memoria_ok():
+            if not e.get('frenada'):
+                log(f"{e['id']}: {estado} confirmado, espera memoria o turno de lanzamiento")
+                guarda('pendiente', {**e, 'frenada': True})
+            continue
+        mueve(e, 'pendiente', 'lanzando')
+        if despierta(e, estado, jobs, lista):
+            guarda('hecha', {**e, 'estado': estado, 'jobs': jobs, 'hecha': time.time()})
+            os.remove(f"{RAIZ}/lanzando/{e['id']}.json")
+            lanzados += 1
+        else:
+            fallos = e.get('fallos', 0) + 1
+            os.remove(f"{RAIZ}/lanzando/{e['id']}.json")
+            guarda('hecha' if fallos >= FALLOS_MAX else 'pendiente', {**e, 'fallos': fallos, 'estado': estado})
+            if fallos >= FALLOS_MAX:
+                log(f"{e['id']}: NO SE PUDO DESPERTAR tras {fallos} intentos")
+    return 0
+
+
+# --- Comandos ---
+
+def registra(a):
+    if os.path.exists(APAGADO):
+        sys.exit('espera-ci apagado: espera como antes')
+    if not re.fullmatch(r'[0-9a-f]{40}', a.sha):
+        sys.exit('espera-ci: --sha debe ser el sha completo de 40 caracteres')
+    if bool(a.al_despertar) == bool(a.lanzar):
+        sys.exit('espera-ci: usa --al-despertar o --lanzar, uno de los dos')
+    ahora, cwd = time.time(), os.environ.get('HERDR_AGENTE_CWD') or os.getcwd()
+    if a.lanzar:
+        destino = {'tipo': 'lanzar', 'nombre': a.lanzar[0], 'brief': os.path.realpath(a.lanzar[1]), 'cwd': REPO}
+        if not os.path.isfile(destino['brief']):
+            sys.exit('espera-ci: el brief no existe')
+        nombre = destino['nombre']
+    else:
+        sid, nombre = os.environ.get('CLAUDE_CODE_SESSION_ID'), os.environ.get('HERDR_AGENTE_NOMBRE')
+        if not (sid and nombre and os.environ.get('HERDR_AGENTE_BRIEF')):
+            sys.exit('espera-ci: --al-despertar necesita una sesión lanzada con herdr-agente; usa --lanzar')
+        destino = {'tipo': 'continuar', 'sid': sid, 'nombre': nombre, 'cwd': cwd, 'brief': os.environ['HERDR_AGENTE_BRIEF'],
+                   'al_despertar': a.al_despertar}
+    id_ = f'{a.pr}-{a.sha[:8]}-{nombre}'
+    if os.path.exists(f'{RAIZ}/pendiente/{id_}.json'):
+        print(f'ESPERA {id_}')
+        return 0
+    guarda('pendiente', {'id': id_, 'pr': a.pr, 'sha': a.sha, 'creada': ahora, 'desde': ahora,
+                         'plazo': ahora + a.plazo * 60, 'reintentos': a.reintentos, 'destino': destino,
+                         'ws': os.environ.get('HERDR_WORKSPACE_ID'), 'visto': None})
+    print(f'ESPERA {id_}')
+    return 0
+
+
+def main():
+    v = sys.argv[1:]
+    if v[:1] == ['lista']:
+        for e in lee('pendiente') + lee('lanzando'):
+            print(f"{e['id']}\t{e['destino']['tipo']}\t{int((time.time() - e['creada']) / 60)} min\tplazo {int((e['plazo'] - time.time()) / 60)} min")
+        return 0
+    if v[:1] == ['tick']:
+        return tick('--seco' in v)
+    if v[:1] in (['cancelar'], ['ahora']) and len(v) == 2:
+        p = f'{RAIZ}/pendiente/{v[1]}.json'
+        if not os.path.exists(p):
+            sys.exit(f'espera-ci: no hay espera {v[1]}')
+        with open(p) as f:
+            e = json.load(f)
+        if v[0] == 'ahora':
+            guarda('pendiente', {**e, 'ahora': True})
+        else:
+            mueve(e, 'pendiente', 'hecha')
+        return 0
+    p = argparse.ArgumentParser(prog='espera-ci', description='Registra una espera de CI y termina.')
+    p.add_argument('pr', type=int)
+    p.add_argument('--sha', required=True)
+    p.add_argument('--al-despertar')
+    p.add_argument('--lanzar', nargs=2, metavar=('NOMBRE', 'BRIEF'))
+    p.add_argument('--reintentos', type=int, default=0)
+    p.add_argument('--plazo', type=int, default=PLAZO_MIN)
+    return registra(p.parse_args(v))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

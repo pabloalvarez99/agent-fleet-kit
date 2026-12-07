@@ -5,7 +5,8 @@ for t in *.test.sh *.test.py; do
   [ -e "$t" ] || continue; case $t in *"${1:-}"*) ;; *) continue ;; esac
   n=$((n + 1)); out=$(mktemp)
   if case $t in *.py) python3 "$t" ;; *) bash "$t" ;; esac >"$out" 2>&1; then
-    echo "ok   $t ($(grep -cE '^ok |\.\.\. ok$' "$out") comprobaciones)"
+    c=$(grep -c '^ok ' "$out"); [ "$c" = 0 ] && c=$(sed -n 's/^Ran \([0-9]*\) tests.*/\1/p' "$out")
+    echo "ok   $t (${c:-0} comprobaciones)"
   else echo "FAIL $t"; grep -vE '^ok ' "$out" | tail -15 | sed 's/^/     /'; f=$((f + 1)); fi
   rm -f "$out"
 done

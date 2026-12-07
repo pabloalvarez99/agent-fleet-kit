@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# foto-prs: escribe la foto de los PR abiertos que lee espera-ci (ESPERAS_FOTO), con una sola consulta a GitHub.
+#   {"at": {"prs": <época>}, "prs": [{"number": N, "head": "<sha>", "checks": "SUCCESS" | "FAILURE" | "PENDING" | … | null}]}
+# checks es el statusCheckRollup del último commit del PR. Corre antes de cada «espera-ci tick» (systemd/espera-ci.service).
+# Si GitHub no responde, la foto anterior queda como está: espera-ci no decide con una foto de más de 5 min.
+# En la flota esta foto la escribe una caché de GitHub que comparten todas las herramientas; aquí va lo mínimo que espera-ci necesita.
+set -euo pipefail
+R=${FLOTA_REPO:?foto-prs: falta FLOTA_REPO (dueño/repo)}
+f=${ESPERAS_FOTO:-${XDG_STATE_HOME:-$HOME/.local/state}/flota/foto-prs.json}; mkdir -p "${f%/*}"
+trap 'rm -f "$f.tmp.$$"' EXIT
+gh api graphql -f owner="${R%/*}" -f name="${R#*/}" -f query='
+  query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
+      number headRefOid commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }' |
+  jq '{at: {prs: (now | floor)}, prs: [.data.repository.pullRequests.nodes[] | {number, head: .headRefOid, checks: (.commits.nodes[0].commit.statusCheckRollup.state // null)}]}' >"$f.tmp.$$"
+mv "$f.tmp.$$" "$f"
