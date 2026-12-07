@@ -1,0 +1,10 @@
+[Unit]
+Description=vigia-pr cada 10 min (apagar: systemctl --user disable --now vigia-pr.timer)
+
+[Timer]
+# OnCalendar y no OnUnitInactiveSec: este último dejó de disparar el 2026-11-25 y el vigía quedó apagado 5 días.
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

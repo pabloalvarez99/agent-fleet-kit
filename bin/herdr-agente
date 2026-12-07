@@ -49,7 +49,7 @@ firma=; [[ $nombre =~ ^(verify|revisa|verifica) ]] && firma=" Tu nombre de verif
 # En $HOME Claude se queda en el diálogo de confianza de carpeta y la sesión aborta (2026-11-11/13): se pide otra carpeta.
 [ "$cwd" = "$HOME" ] && { echo "ABORT $nombre: cwd es \$HOME (diálogo de confianza de carpeta); usa la carpeta de un proyecto" >&2; exit 2; }
 brief=$(realpath -e "$brief" 2>/dev/null) && [ -f "$brief" ] || { echo "ABORT $nombre: brief no existe" >&2; exit 2; }
-# Arranque liviano: sin-herramientas lista las herramientas que un panel no usa (−45 % de tokens de arranque, medido); Haiku además va con settings-rutina.json.
+# Arranque liviano: sin-herramientas lista las herramientas que un panel no usa (−45 % de arranque); Haiku además va con settings-rutina.json.
 # Revertir: renombrar sin-herramientas o settings-rutina.json.
 conf=${HERDR_AGENTE_CONF:-$HOME/.config/herdr-agente}; ajustes=$conf/settings.json
 [[ $model == *haiku* && -f $conf/settings-rutina.json ]] && ajustes=$conf/settings-rutina.json

@@ -1,0 +1,10 @@
+[Unit]
+Description=herdr-pendientes: abre los paneles que herdr-agente dejó en cola por carga y detiene los ag-*.scope sin agente
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20min
+EnvironmentFile=-%h/.config/flota/entorno
+# Los paneles que abre corren en el servidor herdr; KillMode=process no corta un herdr-agente a medio lanzar.
+KillMode=process
+ExecStart=/bin/bash -lc 'herdr-pendientes'

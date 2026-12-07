@@ -1,0 +1,7 @@
+# ~/.config/herdr-agente/roles.tsv: patrón<TAB>modelo<TAB>esfuerzo, o patrón<TAB>script<TAB>comando.
+# Gana la primera línea que calza. Manda sobre --model y --effort (rol-de).
+orq*	claude-opus-5-5	high
+vigilante-*	claude-haiku-5-5	low
+atiende-sesiones*	claude-haiku-5-5	low
+cierre-sesiones*	script	cierre-sesiones
+*	claude-opus-5-5	xhigh

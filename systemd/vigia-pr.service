@@ -1,0 +1,11 @@
+[Unit]
+Description=vigia-pr: ningún PR abierto sin dueño (CI roja → arregla, verde sin VERIFY que cuente → verify)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# FLOTA_REPO, FLOTA_CWD y las demás variables: una línea CLAVE=valor por variable (conf/entorno.example).
+EnvironmentFile=%h/.config/flota/entorno
+# Los herdr-agente que lanza deben sobrevivir al fin del servicio (antes systemd los mataba al terminar).
+KillMode=process
+ExecStart=/bin/bash -lc 'vigia-pr'

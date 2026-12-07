@@ -1,0 +1,16 @@
+# ~/.config/flota/entorno: lo que leen los timers. Una línea CLAVE=valor por variable, sin comillas.
+FLOTA_REPO=acme/app
+FLOTA_CWD=/home/usuario/src/app
+
+# Opcionales
+#FLOTA_BRIEFS=/home/usuario/briefs
+#FLOTA_INBOX=/home/usuario/.local/state/flota/INBOX.md
+#FLOTA_REPO_WS=acme/tools
+#FLOTA_CWD_WS=/home/usuario/src/tools
+#VIGIA_CUPO=2
+#VIGIA_REINTENTO_MIN=180
+#VIGIA_POLITICA=mi-tren dry-run
+#VIGIA_EN_TREN=mi-tren en-fila
+#VIGIA_DIAGNOSTICOS=/home/usuario/diagnosticos-ci
+#HERDR_CUOTA=/home/usuario/bin/mi-medidor-de-cupo
+#HERDR_SIN_COLA_REMOTO=acme/tools
