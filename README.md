@@ -2,7 +2,7 @@
 
 The launch, ownership, watchdog, wait and memory tools from a fleet of Claude Code agents that ships to production.
 
-I run a fleet of Claude Code agents that builds and operates a security platform. It merged 3,630 pull requests in 82 days, and [my profile](https://github.com/pabloalvarez99) says how that was counted. The agents write the code. These scripts are part of the system they work inside: how an agent starts, who owns a pull request, who picks it up when nobody does, and what every agent remembers.
+I run a fleet of Claude Code agents that builds and operates a security platform. It merged 2,794 pull requests in 82 days, and [my profile](https://github.com/pabloalvarez99) says how that was counted. The agents write the code. These scripts are part of the system they work inside: how an agent starts, who owns a pull request, who picks it up when nobody does, and what every agent remembers.
 
 They are the scripts that run in production, with the product's repository and paths turned into configuration. Parts that depend on tools not published here were removed, and the header of each script says what it expects.
 
