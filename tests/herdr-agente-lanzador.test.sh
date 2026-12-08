@@ -23,7 +23,12 @@ printf '#!/bin/sh\n[ -s "$HOME/carga" ] || exit 0; cat "$HOME/carga"; exit 1\n' 
 cat >"$T/bin/systemctl" <<'SYSTEMCTL_FALSO'
 #!/bin/sh
 echo "$*" >>"$HOME/systemctl"
-case "$*" in *list-units*) cat "$HOME/scopes" ;; *show*) echo 0 ;; esac
+# La edad del scope sale de $HOME/edad, en segundos. Un «0» fijo lo hacía nacer con la máquina, y en una recién
+# encendida (un runner de CI) ningún scope llegaba a los 10 min.
+case "$*" in
+  *list-units*) cat "$HOME/scopes" ;;
+  *show*) echo $(( ($(cut -d. -f1 /proc/uptime) - $(cat "$HOME/edad")) * 1000000 )) ;;
+esac
 SYSTEMCTL_FALSO
 printf '#!/bin/sh\nexit 1\n' >"$T/bin/rol-de"
 for s in pr-dueno brief-lint sleep cuota; do printf '#!/bin/sh\nexit 0\n' >"$T/bin/$s"; done
@@ -79,9 +84,11 @@ eq "briefs.tsv registra el nombre pedido" "$(awk -F'\t' -v n="$n" '$1 == n {prin
 eq "la sesión corre en su scope" "$(grep -c "^systemctl --user stop ag-$n.scope 2>/dev/null; busctl --user call .* StartTransientUnit 'ssa(sv)a(sa(sv))' ag-$n.scope fail 2 PIDs au 1 \\$\\$ " "$T/pane-runs")" 1
 eq "el scope va antes de arrancar claude" "$(grep -e "StartTransientUnit .* ag-$n.scope" -e "HERDR_AGENTE_NOMBRE=$n " "$T/pane-runs" | cut -c1-5 | tr '\n' ' ')" "syste unset "
 
-# Scopes: herdr-pendientes detiene los ag-*.scope sin agente; nunca si la lista de herdr viene vacía.
-printf 'ag-verify-1.scope loaded active running x\nag-muerto.scope loaded active running x\n' >"$T/scopes"; : >"$T/systemctl"
-"$H/herdr-pendientes"
+# Scopes: herdr-pendientes detiene los ag-*.scope sin agente y con más de 10 min; nunca si la lista de herdr viene vacía.
+printf 'ag-verify-1.scope loaded active running x\nag-muerto.scope loaded active running x\n' >"$T/scopes"
+echo 60 >"$T/edad"; : >"$T/systemctl"; "$H/herdr-pendientes"
+eq "un scope de un minuto no se detiene" "$(grep -c 'stop' "$T/systemctl")" 0
+echo 3600 >"$T/edad"; : >"$T/systemctl"; "$H/herdr-pendientes"
 eq "detiene solo el scope sin agente" "$(grep -o 'stop .*' "$T/systemctl" | tr '\n' ' ')" "stop ag-muerto.scope "
 : >"$T/lista"; : >"$T/systemctl"; "$H/herdr-pendientes"
 eq "lista de herdr vacía: no detiene nada" "$(grep -c 'stop' "$T/systemctl")" 0
