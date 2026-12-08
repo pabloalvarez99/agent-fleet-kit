@@ -62,7 +62,7 @@ Each rule is in the code next to the date of the failure that produced it.
 
 An agent starts with no memory of what the others learned. `cb` gives the fleet one. It is a git repository of Markdown notes that every agent reads before it works and writes when it finishes.
 
-In the fleet's own vault, 12,829 commits made between 2026-11-03 and 2026-12-07 carry the `nota:` message that `cb` writes. The vault holds 6,513 notes and 433 lessons, and the most repeated lesson was recorded 227 times. I counted those on 2026-12-07 with `git log --grep '^nota: '`, `find` and `grep`.
+In the fleet's own vault, 12,893 commits made between 2026-11-03 and 2026-12-07 carry the `nota:` message that `cb` writes. The vault holds 6,541 notes and 435 lessons, and the most repeated lesson was recorded 227 times. I counted those on 2026-12-07 with `git log --grep '^nota: '`, `find` and `grep`.
 
 | Command | What it does |
 | --- | --- |
