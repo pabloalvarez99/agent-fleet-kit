@@ -52,17 +52,19 @@ veredictos() { gh api "repos/$1/issues/$2/comments" --paginate -q '.[]|select((.
 politica=; [ -n "${VIGIA_POLITICA:-}" ] && politica=$(timeout 240 bash -c "$VIGIA_POLITICA" 2>/dev/null | grep '^POLICY' | sort -u)
 # PR que ya van en el tren: no se tocan (arreglar un «conflicto» mueve el head y el tren lo suelta; 2026-11-14).
 en_tren=" $([ -n "${VIGIA_EN_TREN:-}" ] && timeout 120 bash -c "$VIGIA_EN_TREN" 2>/dev/null | tr -d '#' | tr '\n' ' ') "
+# Un job de Actions trae status y conclusion; un estado externo (Vercel, CircleCI) solo state. Un cancelado no es verde
+# (el arreglo lo relanza), salvo que el mismo check tenga otra corrida posterior: entonces manda la nueva.
+CHECKS='def rojos: ([.statusCheckRollup[]?|select((.conclusion|IN("FAILURE","TIMED_OUT","STARTUP_FAILURE")) or (.state|IN("FAILURE","ERROR")))]|length)
+    + ([.statusCheckRollup[]?]|group_by([.workflowName,.name])|map(max_by(.startedAt//"")|select(.conclusion=="CANCELLED"))|length);
+  def corriendo: [.statusCheckRollup[]?|select((.status!="COMPLETED" and .status!=null) or (.state|IN("PENDING","EXPECTED")))]|length;'
 gh pr list -R $R --state open --json number,headRefOid,isDraft,mergeable,statusCheckRollup -L 100 \
-  -q '.[]|select(.isDraft|not)|[.number,.headRefOid,
-      ([.statusCheckRollup[]|select(.conclusion=="FAILURE" or .conclusion=="TIMED_OUT" or .conclusion=="STARTUP_FAILURE")]|length),
-      ([.statusCheckRollup[]|select(.status!="COMPLETED" and .status!=null)]|length),
-      (.statusCheckRollup|length), .mergeable]|@tsv' 2>/dev/null |
+  -q "$CHECKS"' .[]|select(.isDraft|not)|[.number,.headRefOid,rojos,corriendo,(.statusCheckRollup|length),.mergeable]|@tsv' 2>/dev/null |
 while IFS=$'\t' read -r pr sha rojos corriendo total conflicto; do
   s7=${sha:0:7}
   case "$en_tren" in *" $pr "*) log "#$pr va en el tren: no lo toco"; continue;; esac
   # Conflicto con main: la CI no corre y un VERIFY no sirve → arreglar primero (mejora 2026-11-13).
   if [ "$conflicto" = CONFLICTING ]; then lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: CONFLICTO con main; resuélvelo y deja la CI verde." "$pr-$s7.arregla"; continue; fi
-  if [ "$rojos" -gt 0 ] && [ "$corriendo" -eq 0 ]; then lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: CI roja." "$pr-$s7.arregla"; continue; fi
+  if [ "$rojos" -gt 0 ] && [ "$corriendo" -eq 0 ]; then lanza "arregla-$pr-$s7" "$B/arregla-pr.md" "Tu PR: #$pr de $R, head $sha: CI roja o cancelada." "$pr-$s7.arregla"; continue; fi
   [ "$corriendo" -gt 0 ] && continue
   [ "$total" -eq 0 ] && { log "#$pr $s7 sin checks (revisar a mano)"; continue; }
   # VERIFY con cambios pedidos (CHANGES/ISSUES) sobre este head → arreglo con los hallazgos, no otro verificador (mejora 2026-11-13).
@@ -90,7 +92,7 @@ done
 # PR verde sin VERIFY sobre su head → verify-ws<pr>-<sha7>; con CHANGES o CI roja → arregla-ws<pr>-<sha7>. Sin política.
 RW=${FLOTA_REPO_WS:-}; CWD_WS=${FLOTA_CWD_WS:-$REPO}
 [ -n "$RW" ] && gh pr list -R $RW --state open --json number,headRefOid,isDraft,statusCheckRollup -L 50 \
-  -q '.[]|select(.isDraft|not)|[.number,.headRefOid,([.statusCheckRollup[]|select(.conclusion=="FAILURE")]|length),([.statusCheckRollup[]|select(.status!="COMPLETED" and .status!=null)]|length)]|@tsv' 2>/dev/null |
+  -q "$CHECKS"' .[]|select(.isDraft|not)|[.number,.headRefOid,rojos,corriendo]|@tsv' 2>/dev/null |
 while IFS=$'\t' read -r pr sha rojos corriendo; do
   s7=${sha:0:7}; [ "$corriendo" -gt 0 ] && continue
   ult=$(veredictos "$RW" "$pr" "$s7" | grep -v '^VERIFY BLOCKED' | tail -1)

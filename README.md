@@ -16,7 +16,7 @@ None of them asks a model anything. The decisions are made by bash, Python, SQLi
                                                              ▼
                      vigia-pr, every 10 minutes, for each open pull request
                      ┌─────────────────────────────────────────────────────┐
-                     │ red CI, or a conflict with main  → start a fixer    │
+                     │ red or cancelled CI, or conflict  → start a fixer    │
                      │ a verdict that asked for changes → start a fixer    │
                      │ green CI and no verdict yet      → start a verifier │
                      │ someone alive already owns it    → leave it alone   │
