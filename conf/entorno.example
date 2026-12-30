@@ -11,6 +11,7 @@ FLOTA_CWD=/home/usuario/src/app
 #VIGIA_REINTENTO_MIN=180
 #VIGIA_POLITICA=mi-tren dry-run
 #VIGIA_EN_TREN=mi-tren en-fila
+#VIGIA_AUTORES=mi-bot[bot]
 #VIGIA_DIAGNOSTICOS=/home/usuario/diagnosticos-ci
 #HERDR_CUOTA=/home/usuario/bin/mi-medidor-de-cupo
 #HERDR_SIN_COLA_REMOTO=acme/tools

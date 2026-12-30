@@ -45,7 +45,10 @@ lanza() { local nombre=$1 brief=$2 nota=$3 marca=$4 cwd=${5:-$REPO}
 }
 # Veredictos de un head: solo la primera línea de cada comentario, como los lee el tren. Un «Arreglo tras VERIFY CHANGES … <sha>»
 # no es veredicto (2026-12-03: un PR se relanzaba como arregla cada 3 h y nunca llegaba al verify).
-veredictos() { gh api "repos/$1/issues/$2/comments" --paginate -q '.[].body|split("\n")[0]' 2>/dev/null | grep -E "^VERIFY (APPROVED|CHANGES|ISSUES|BLOCKED) $3"; }
+# Solo cuentan los de dueños, miembros y colaboradores del repo, más los de VIGIA_AUTORES (usuarios separados por coma, para un bot):
+# en un repo público comenta cualquiera, y un VERIFY CHANGES manda a un agente a hacer lo que dice el comentario.
+AUTORES=$(jq -Rc 'split(",")|map(gsub("^\\s+|\\s+$";""))' <<<"${VIGIA_AUTORES:-}")
+veredictos() { gh api "repos/$1/issues/$2/comments" --paginate -q '.[]|select((.author_association|IN("OWNER","MEMBER","COLLABORATOR")) or (.user.login|IN('"$AUTORES"'[])))|.body|split("\n")[0]' 2>/dev/null | grep -E "^VERIFY (APPROVED|CHANGES|ISSUES|BLOCKED) $3"; }
 politica=; [ -n "${VIGIA_POLITICA:-}" ] && politica=$(timeout 240 bash -c "$VIGIA_POLITICA" 2>/dev/null | grep '^POLICY' | sort -u)
 # PR que ya van en el tren: no se tocan (arreglar un «conflicto» mueve el head y el tren lo suelta; 2026-11-14).
 en_tren=" $([ -n "${VIGIA_EN_TREN:-}" ] && timeout 120 bash -c "$VIGIA_EN_TREN" 2>/dev/null | tr -d '#' | tr '\n' ' ') "

@@ -49,7 +49,7 @@ Each rule is in the code next to the date of the failure that produced it.
 
 - **Every pull request has one owner.** `vigia-pr` starts at most one session per pull request, head and kind. It skips a pull request whose registered owner is still alive in herdr, even when the owner's name does not carry the number. `pr-dueno` refuses to replace an owner that is working, with exit code 3. It replaces one that is idle, done or gone.
 - **A verifier's name is never reused.** On 2026-11-25 two panes verified the same head under the same name, and both signed. `nombre-unico` now hands out `-2`, `-3` under a lock, and `herdr-agente` tells each verifier which name to sign with.
-- **A verdict is the first line of a comment.** `VERIFY APPROVED <sha>` and nothing else. On 2026-12-03 a comment that quoted "VERIFY CHANGES" in a sentence sent one pull request back to a fixer every three hours, and it never reached a verifier.
+- **A verdict is the first line of a comment.** `VERIFY APPROVED <sha>` and nothing else. On 2026-12-03 a comment that quoted "VERIFY CHANGES" in a sentence sent one pull request back to a fixer every three hours, and it never reached a verifier. Only a comment by the owner, a member or a collaborator counts, because a verdict that asks for changes sends an agent to do what the comment says. Name a bot that signs verdicts in `VIGIA_AUTORES`.
 - **Launching never waits.** A launch used to wait up to 30 minutes for load to drop, with its caller blocked. If the caller died, the launch was lost. Now the launch becomes a file in a queue and the command returns at once.
 - **The watchdog has a budget per round.** Without one it started about 20 sessions at once on 2026-11-25, and machine load reached 138. The default is two.
 - **The same brief does not run twice.** A launch with the same brief and note as a working session aborts. Since 2026-12-06 the registry is written under `flock`. Two launches had shared one temp file, and a row was lost.
@@ -171,6 +171,7 @@ herdr-agente arregla-login ~/src/app briefs/arregla-pr.md --nota "Tu PR: #12 de 
 | `VIGIA_REINTENTO_MIN` | `vigia-pr` | Minutes before the same pull request, head and kind may be tried again. Default 180. |
 | `VIGIA_POLITICA` | `vigia-pr` | A command that prints `POLICY #<pr> <sha8> …` lines, with `HOLD: <reason>` when a verdict does not count yet. |
 | `VIGIA_EN_TREN` | `vigia-pr` | A command that prints the pull requests already in a merge queue. The watchdog leaves those alone. |
+| `VIGIA_AUTORES` | `vigia-pr` | Comma-separated logins whose verdicts also count, such as a bot. By default only owners, members and collaborators count. |
 | `VIGIA_DIAGNOSTICOS` | `vigia-pr` | A folder with `<pr>.md` files. A diagnosis written there travels in the fixer's note. |
 | `HERDR_CUOTA` | `herdr-agente` | A quota meter. `$HERDR_CUOTA --estado` prints one line with `estado=normal`, `frenar` or `parar`, and `reinicio=<time>`. |
 | `HERDR_VERIF_CUPO` | `herdr-agente` | Verifiers that may work at once before a new one waits for load. Default 4. |
