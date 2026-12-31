@@ -1,0 +1,35 @@
+$ cb g transversal/decisiones/2026-12-07-waits "Wait on events, not on timers"   # note on stdin
+guardada transversal/decisiones/2026-12-07-waits
+$ cb lec "Espera la CI con espera-ci, nunca con sleep"
+creada transversal/lecciones/espera-ci-sleep
+$ cb lec "No esperes la CI con sleep: usa espera-ci"   # same rule, other words
+sumada transversal/lecciones/espera-ci-sleep (veces 2)
+$ cb q "how do agents wait for CI"
+transversal/decisiones/2026-12-07-waits:12-13  § Wait on events, not on timers
+  An agent slept through a CI run and burned its budget. Agents now register a wait and end their turn.
+transversal/lecciones/espera-ci-sleep:19-20  § Espera la CI con espera-ci, nunca con sleep · Evidencia
+  - 2026-12-31: creada
+  - 2026-12-31: «No esperes la CI con sleep: usa espera-ci»
+$ tests/run
+ok   brief-lint.test.sh (7 comprobaciones)
+ok   carga-ok.test.sh (10 comprobaciones)
+ok   ci-state.test.sh (12 comprobaciones)
+ok   herdr-agente-cupo.test.sh (20 comprobaciones)
+ok   herdr-agente-lanzador.test.sh (24 comprobaciones)
+ok   herdr-agente-registro.test.sh (7 comprobaciones)
+ok   nombre-unico.test.sh (9 comprobaciones)
+ok   rol-de.test.sh (9 comprobaciones)
+ok   vigia-pr-duenos.test.sh (33 comprobaciones)
+ok   vigia-pr-veredicto.test.sh (1 comprobaciones)
+ok   espera-ci.test.py (23 comprobaciones)
+ok   cb/test_bitacora_concurrente.py (2 comprobaciones)
+ok   cb/test_cli.py (21 comprobaciones, 3 sin correr)
+ok   cb/test_contexto.py (3 comprobaciones)
+ok   cb/test_contrato.py (8 comprobaciones)
+ok   cb/test_esquema.py (11 comprobaciones, 1 sin correr)
+ok   cb/test_exclusion.py (4 comprobaciones)
+ok   cb/test_indice.py (4 comprobaciones)
+ok   cb/test_lec.py (15 comprobaciones)
+ok   cb/test_runbook_fechado.py (4 comprobaciones)
+
+20 pruebas, 0 con fallas
